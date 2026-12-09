@@ -67,3 +67,7 @@ The same executable runs all modes. A custom simulator or robot only needs its o
 ## Upstream
 
 The π model, preprocessing and inference transforms are derived from [Physical Intelligence openpi](https://github.com/Physical-Intelligence/openpi). Source copyright notices and the Apache-2.0 license are retained. The bundled model patches include Hugging Face Transformers code. LIBERO and checkpoint assets are distributed by their respective projects.
+
+## Evaluation records
+
+See [the paired LIBERO runs](results/libero_4090/README.md) for initial states, selection protocol, outcomes, timing and exact configs.
