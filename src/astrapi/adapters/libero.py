@@ -160,6 +160,11 @@ class LiberoAdapter:
                        "the phase leading up to it. Preserve object identities and spatial qualifiers. "
                        "Use the actual visible state for recovery. An episode has a 20 Hz action clock; "
                        "a pick and transfer typically occupies many tens of actions.")
+        if stages and self.config.get("skill_phrasing", False):
+            prompt += (" Phrase instructions like LIBERO task descriptions, e.g. 'open the top drawer of "
+                       "the cabinet'. Repeat the same instruction throughout a whole object-level skill, "
+                       "including its approach, grasp, movement and release waypoints. Change instruction "
+                       "only when moving to the next independently meaningful manipulation goal.")
         packet = dict(prompt=prompt, schema=schema, images=images)
         endpoint = self.config.get("astra_socket") or os.environ.get("ASTRAPI_ASTRA_SOCKET")
         timeout = self.config.get("astra_timeout", 180)

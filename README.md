@@ -51,7 +51,7 @@ python -m astrapi.astra_worker ssh -T gpu '/path/to/venv/bin/python -m astrapi.a
 
 Set `ASTRAPI_ASTRA_SOCKET=/private/runtime/astra.sock` on the inference server. The runtime directory must already exist. This transfers planning inputs over SSH and keeps login credentials on the worker. Simulation and π inference still run on the inference GPU.
 
-For the hard-task comparison, `configs/libero_long.json` screens all ten LIBERO-Long tasks, and `configs/libero90_challenge.json` selects eight LIBERO-90 tasks. Both use 520 steps. `initial_state_start` selects the first benchmark initial-state index. The challenge config also enables `stage_instructions`: Astra writes a phase instruction up to each scheduled waypoint, and π receives the instruction for the first uncommitted step. All modes use the same simulator success predicate, checkpoint and cameras.
+For the hard-task comparison, `configs/libero_long.json` screens all ten LIBERO-Long tasks, and `configs/libero90_challenge.json` selects eight LIBERO-90 tasks. Both use 520 steps. `initial_state_start` selects the first benchmark initial-state index. The challenge config also enables `stage_instructions`: Astra writes a phase instruction up to each scheduled waypoint, and π receives the instruction for the first uncommitted step. Set `skill_phrasing` to request a single task-style instruction across the approach, grasp, transport and release phases of an object-level skill. All modes use the same simulator success predicate, checkpoint and cameras.
 
 ## Use another task or robot
 
