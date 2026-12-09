@@ -168,7 +168,11 @@ class LiberoAdapter:
         packet = dict(prompt=prompt, schema=schema, images=images)
         endpoint = self.config.get("astra_socket") or os.environ.get("ASTRAPI_ASTRA_SOCKET")
         timeout = self.config.get("astra_timeout", 180)
-        if endpoint:
+        if self.config.get("planner_model") == "qwen4-max":
+            from astrapi.qwen import generate as qwen_generate
+            plan = qwen_generate(packet, timeout=timeout)
+            print(f"qwen4-max episode={meta['episode']} turn={turn} observed_step={step} waypoints={len(plan['waypoints'])}", flush=True)
+        elif endpoint:
             plan = request(endpoint, packet, timeout=timeout+10)
         else:
             plan = generate(packet, executable=self.config.get("astra_command","codex"),
