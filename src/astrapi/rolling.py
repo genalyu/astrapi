@@ -61,6 +61,8 @@ class RollingPlanner:
         if self.pending is None and self.source_step < step:
             submit()
         indices = {s-step-1:v for s,v in points.items() if step+len(prefix)<s<=step+self.horizon}
+        if hasattr(policy, "condition_observation"):
+            imgs = policy.condition_observation(imgs, guide, boundary)
         chunk = policy.window(q, imgs, indices, prefix)
         return {"guide":guide, "window":chunk.tolist(), "last_step":max(points),
                 "observed_step":step, "anchor_steps":[step+i+1 for i in indices]}

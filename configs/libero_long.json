@@ -1,0 +1,27 @@
+{
+  "adapter": "astrapi.adapters.libero:LiberoAdapter",
+  "mode": "astra_rtc",
+  "libero_root": "${LIBERO_ROOT}",
+  "suite": "libero_10",
+  "tasks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "episodes": 1,
+  "seed": 7,
+  "horizon": 10,
+  "action_dim": 7,
+  "stride": 5,
+  "delay": 1,
+  "max_steps": 520,
+  "checkpoint": "${ASTRAPI_CHECKPOINT}",
+  "anchor_gain": 0.2
+}

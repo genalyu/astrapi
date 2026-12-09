@@ -76,7 +76,10 @@ def main():
     adapter = getattr(import_module(module), factory)(config)
     try:
         for task in config["tasks"]:
-            for episode in range(config.get("episodes", 1)):
+            first = config.get("initial_state_start", 0)
+            if first < 0 or config.get("episodes", 1) < 1:
+                raise ValueError("Expected nonnegative initial_state_start and positive episodes")
+            for episode in range(first, first + config.get("episodes", 1)):
                 row = json.dumps(run_episode(adapter, config, task, episode))
                 print(row, flush=True)
                 if args.output:

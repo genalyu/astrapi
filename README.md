@@ -41,7 +41,7 @@ astrapi configs/libero.json --mode astra_rtc --output astra.jsonl
 
 `astra_rtc` additionally requires an authenticated Codex CLI with access to the configured Astra model. Each planning request sends the task, TCP state and two current images to that backend. The other modes run locally after installation. The JSON config selects suite, tasks, initial-state count, seed, horizon, stride, committed delay and step limit. Match the horizon and transforms to the checkpoint.
 
-RTC here uses hard flow inpainting of the committed prefix. The simulator dispatches that prefix while another thread samples the next chunk. It waits if the prefix runs out. The Astra adapter accepts absolute world poses, estimates the nominal trajectory with clipped OSC increments and the controller's translation and rotation scales, then conditions a second sample on the commands at selected frames. Hard constraints apply to action values; actual Cartesian tracking depends on dynamics and the newly sampled surrounding commands. Success comes from the simulator.
+RTC here uses hard flow inpainting of the committed prefix. The simulator dispatches that prefix while another thread samples the next chunk. It waits if the prefix runs out. The Astra adapter accepts absolute world poses, estimates the nominal trajectory with clipped OSC increments and the controller's translation and rotation scales, then conditions a second sample on the commands at selected frames. The optional LIBERO setting `anchor_gain` blends the nominal command toward this correction before hard inpainting (1.0 uses the whole correction). Hard constraints apply to action values; actual Cartesian tracking depends on dynamics and the newly sampled surrounding commands. Success comes from the simulator.
 
 If Astra is authenticated on a separate machine, run the bundled stdio worker there. An example with the inference server configured as the SSH alias `gpu`:
 
@@ -50,6 +50,8 @@ python -m astrapi.astra_worker ssh -T gpu '/path/to/venv/bin/python -m astrapi.a
 ```
 
 Set `ASTRAPI_ASTRA_SOCKET=/private/runtime/astra.sock` on the inference server. The runtime directory must already exist. This transfers planning inputs over SSH and keeps login credentials on the worker. Simulation and π inference still run on the inference GPU.
+
+For the hard-task comparison, `configs/libero_long.json` screens all ten LIBERO-Long tasks, and `configs/libero90_challenge.json` selects eight LIBERO-90 tasks. Both use 520 steps. `initial_state_start` selects the first benchmark initial-state index. The challenge config also enables `stage_instructions`: Astra writes a phase instruction up to each scheduled waypoint, and π receives the instruction for the first uncommitted step. All modes use the same simulator success predicate, checkpoint and cameras.
 
 ## Use another task or robot
 

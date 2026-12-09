@@ -44,6 +44,9 @@ class LiberoAdapter:
                 os.environ["LIBERO_CONFIG_PATH"] = str(location)
         from libero.libero import benchmark
         self.config = config
+        self.anchor_gain = float(config.get("anchor_gain", 1.0))
+        if not 0 <= self.anchor_gain <= 1:
+            raise ValueError("anchor_gain must be in [0,1]")
         self.suite = benchmark.get_benchmark_dict()[config["suite"]]()
         self.env = None
         root = Path(os.path.expandvars(config["checkpoint"])).expanduser()
@@ -122,7 +125,8 @@ class LiberoAdapter:
             if i in targets:
                 goal = targets[i]
                 delta = np.r_[goal[:3]-pos, (Rotation.from_rotvec(goal[3:6])*rot.inv()).as_rotvec()]
-                row = np.r_[np.clip(delta/self.scale,-1,1), goal[6]]
+                correction = np.r_[np.clip(delta/self.scale,-1,1), goal[6]]
+                row = row + self.anchor_gain * (correction - row)
                 anchors[i] = row
             step = np.clip(row[:6],-1,1)*self.scale
             pos += step[:3]
@@ -138,6 +142,10 @@ class LiberoAdapter:
         vector = {"type":"array","items":{"type":"number"},"minItems":7,"maxItems":7}
         waypoint = {"type":"object","properties":{"step":{"type":"integer"},"pose":vector},
                     "required":["step","pose"],"additionalProperties":False}
+        stages = self.config.get("stage_instructions", False)
+        if stages:
+            waypoint["properties"]["instruction"] = {"type":"string"}
+            waypoint["required"].append("instruction")
         schema = {"type":"object","properties":{"waypoints":{"type":"array","items":waypoint}},
                   "required":["waypoints"],"additionalProperties":False}
         step = meta["observed_step"]
@@ -147,6 +155,11 @@ class LiberoAdapter:
                   "absolute TCP waypoints from here to completion. Pose is [x,y,z,rx,ry,rz,gripper]; "
                   "gripper -1 open, +1 close. Use increasing future GLOBAL step indices. "
                   "First anchor within 8 steps; cover the remaining task. Return only the schema JSON.")
+        if stages:
+            prompt += (" For every waypoint include a short natural-language manipulation instruction for "
+                       "the phase leading up to it. Preserve object identities and spatial qualifiers. "
+                       "Use the actual visible state for recovery. An episode has a 20 Hz action clock; "
+                       "a pick and transfer typically occupies many tens of actions.")
         packet = dict(prompt=prompt, schema=schema, images=images)
         endpoint = self.config.get("astra_socket") or os.environ.get("ASTRAPI_ASTRA_SOCKET")
         timeout = self.config.get("astra_timeout", 180)
@@ -166,7 +179,16 @@ class LiberoAdapter:
             previous = i
         if not points:
             raise ValueError("Empty Astra plan; simulator determines completion")
-        return {"status":"move","source_step":step}, points
+        guide = {"status":"move","source_step":step}
+        if stages:
+            guide["instructions"] = [(w["step"], w["instruction"]) for w in plan["waypoints"]]
+        return guide, points
+
+    def condition_observation(self, sensors, guide, boundary):
+        for step, prompt in guide.get("instructions", ()):
+            if step > boundary:
+                return {**sensors, "prompt":prompt}
+        return sensors
 
     def close(self):
         if self.env is not None:
