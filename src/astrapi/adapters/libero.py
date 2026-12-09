@@ -23,6 +23,10 @@ from astrapi.rolling import sample_window
 from astrapi.shared.normalize import load
 
 
+def joint_outputs(data):
+    return {"actions":np.asarray(data["actions"])[:,:8]}
+
+
 class LiberoAdapter:
     def __init__(self, config):
         if config.get("libero_root"):
@@ -51,18 +55,21 @@ class LiberoAdapter:
         self.env = None
         root = Path(os.path.expandvars(config["checkpoint"])).expanduser()
         self.device = config.get("device", "cuda:0")
-        cfg = Pi0Config(pi05=True, action_horizon=config["horizon"], discrete_state_input=False,
+        base = config.get("action_space") == "franka_joint"
+        cfg = Pi0Config(pi05=True, action_horizon=config["horizon"], discrete_state_input=base,
                         pytorch_compile_mode=None)
         model = PI0Pytorch(cfg)
         load_model(model, str(root/"model.safetensors"), strict=True)
         model.eval().requires_grad_(False)
-        stats = load(root)
+        stats = load(root/"assets/franka" if base else root)
+        self.base_joint = base
+        delta_mask = T.make_bool_mask(7,-1)
         self.latent_dim = cfg.action_dim
         self.policy = Policy(model, is_pytorch=True, pytorch_device=self.device, transforms=[
-            LiberoInputs(cfg.model_type), T.Normalize(stats, use_quantiles=True),
+            LiberoInputs(cfg.model_type), *([T.DeltaActions(delta_mask)] if base else []), T.Normalize(stats, use_quantiles=True),
             T.ResizeImages(224,224), T.TokenizePrompt(PaligemmaTokenizer(cfg.max_token_len,
-                path=root/"tokenizer.model"), discrete_state_input=False), T.PadStatesAndActions(32)],
-            output_transforms=[T.Unnormalize(stats, use_quantiles=True), LiberoOutputs()])
+                path=Path(os.path.expandvars(config["tokenizer"])) if base else root/"tokenizer.model"), discrete_state_input=base), T.PadStatesAndActions(32)],
+            output_transforms=[T.Unnormalize(stats, use_quantiles=True), *([T.AbsoluteActions(delta_mask), joint_outputs] if base else [LiberoOutputs()])])
 
     def reset(self, task_id, episode, seed):
         from libero.libero import get_libero_path
@@ -91,14 +98,27 @@ class LiberoAdapter:
         sensors = {name: np.ascontiguousarray(obs[key][::-1, ::-1])
                    for name,key in [("observation/image","agentview_image"),
                                     ("observation/wrist_image","robot0_eye_in_hand_image")]}
+        if self.base_joint:
+            ctrl = self.env.env.robots[0].controller
+            ctrl.update(force=True)
+            closure = np.clip(1.0 - abs(np.diff(state[-2:])[0])/0.08,0,1)
+            sensors["joint_state"] = np.r_[ctrl.joint_pos.copy(),closure]
+            sensors["jacobian"] = ctrl.J_full.copy()
         sensors["prompt"] = self.prompt
         return state, sensors
 
     def step(self, action):
+        if self.base_joint:
+            ctrl = self.env.env.robots[0].controller
+            ctrl.update(force=True)
+            twist = ctrl.J_full @ (action[:7] - ctrl.joint_pos)
+            action = np.r_[np.clip(twist/self.scale,-1,1),np.clip(2*action[7]-1,-1,1)]
         obs, _, done, _ = self.env.step(action.tolist())
         return *self.pack(obs), bool(done)
 
     def window(self, state, sensors, targets, committed):
+        if self.base_joint:
+            return self.joint_window(state,sensors,targets,committed)
         observation = {**sensors, "observation/state":state}
         noise = None
         if targets:
@@ -132,6 +152,30 @@ class LiberoAdapter:
             pos += step[:3]
             rot = Rotation.from_rotvec(step[3:])*rot
         return exact_prefix(sample(anchors))
+
+    def joint_window(self, state, sensors, targets, committed):
+        q = sensors["joint_state"]
+        jac = sensors["jacobian"]
+        obs = {**sensors,"observation/state":q}
+        h = self.config["horizon"]
+        noise = torch.randn((h,self.latent_dim),device=self.device).cpu().numpy() if targets else None
+        def sample(anchors):
+            with torch.autocast("cuda",dtype=torch.bfloat16):
+                rows = sample_window(self.policy,obs,h,8,anchors,committed,noise=noise).astype(float)
+            if len(committed):
+                rows[:len(committed)] = committed
+            return rows
+        nominal = sample({})
+        if not targets:
+            return nominal
+        anchors = {}
+        inverse = jac.T @ np.linalg.inv(jac @ jac.T + 0.001*np.eye(6))
+        for i, pose in targets.items():
+            twist = np.r_[pose[:3]-state[:3],
+                          (Rotation.from_rotvec(pose[3:6])*Rotation.from_rotvec(state[3:6]).inv()).as_rotvec()]
+            goal = np.r_[q[:7]+inverse@twist, (pose[6]+1)/2]
+            anchors[i] = nominal[i] + self.anchor_gain*(goal-nominal[i])
+        return sample(anchors)
 
     def plan(self, state, sensors, meta, turn):
         images = []
