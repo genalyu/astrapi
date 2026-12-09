@@ -1,0 +1,4 @@
+policy_name: AstraPiN0
+instuction_file: null
+qpos_dim: 8
+prompt: Insert the peg into the hole
