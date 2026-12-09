@@ -34,9 +34,10 @@ for file in model.safetensors tokenizer.model; do
 done
 curl -fL "$base/assets/physical-intelligence/libero/norm_stats.json" -o "$ASTRAPI_CHECKPOINT/norm_stats.json"
 (cd "$ASTRAPI_CHECKPOINT" && echo '407770ab14fd23bc79c4ae3dde42bf67da3847ed51a54a73fe6fc28da5a14b74  model.safetensors' | sha256sum -c -)
-astrapi configs/libero.json --mode pi --output pi.jsonl
-astrapi configs/libero.json --mode rtc --output rtc.jsonl
-astrapi configs/libero.json --mode astra_rtc --output astra.jsonl
+mkdir -p results
+astrapi configs/libero.json --mode pi --output results/pi.jsonl
+astrapi configs/libero.json --mode rtc --output results/rtc.jsonl
+astrapi configs/libero.json --mode astra_rtc --output results/astra.jsonl
 ```
 
 `astra_rtc` additionally requires an authenticated Codex CLI with access to the configured Astra model. Each planning request sends the task, TCP state and two current images to that backend. The other modes run locally after installation. The JSON config selects suite, tasks, initial-state count, seed, horizon, stride, committed delay and step limit. Match the horizon and transforms to the checkpoint.
@@ -68,6 +69,9 @@ The same executable runs all modes. A custom simulator or robot only needs its o
 
 The π model, preprocessing and inference transforms are derived from [Physical Intelligence openpi](https://github.com/Physical-Intelligence/openpi). Source copyright notices and the Apache-2.0 license are retained. The bundled model patches include Hugging Face Transformers code. LIBERO and checkpoint assets are distributed by their respective projects.
 
-## Evaluation records
+## Additional inference entry points
 
-See [the paired LIBERO runs](results/libero_4090/README.md) for initial states, selection protocol, outcomes, timing and exact configs.
+- For direct numeric Astra control, set `LIBERO_ROOT` and `ASTRAPI_ASTRA_SOCKET`, then run `python -m astrapi.libero_direct results/direct --suite libero_goal --task 8 --initial 0 --budget 300`. Use a fresh output directory for each run.
+- For frozen π0.5 base, set `PI05_BASE_CHECKPOINT` to the converted base checkpoint directory and `PALIGEMMA_TOKENIZER` to the tokenizer file. Run `astrapi configs/libero_pi05_base.json` using the same LIBERO setup above.
+- To use Qwen4-Max as the LIBERO planner, set `planner_model` to `qwen4-max` in an `astra_rtc` config and provide `DASHSCOPE_API_KEY` in the environment.
+- For N0-VTLA on UniVTAC and NeoSim, see the [simulation setup and calibration instructions](examples/n0vtla/README.md).

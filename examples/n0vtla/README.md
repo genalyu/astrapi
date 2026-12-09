@@ -21,3 +21,5 @@ Generate the inference normalization file separately for each embodiment. The st
     python examples/n0vtla/serve.py --config vtla_tactile_posttrain --ckpt /path/to/n0-vtla-base --stats /path/to/stats --arms 1 --addr tcp://127.0.0.1:19556
 
 Use --arms 2 and the dual-arm statistics for NeoSim. The simulator deploy configs are AstraPiN0/base_insert and AstraPiN0/base_bowls. ASTRAPI_N0_MODE selects n0 or astra_n0. ASTRAPI_POLICY_SEED defaults to 101 for these EEF configs. Set the environment seed with the benchmark arguments. The joint-action simulation checkpoints require their own deploy configs.
+
+For the supplied simulator environments, pass `--stats examples/n0vtla/calibration/insert` or `--stats examples/n0vtla/calibration/bowls`. These EEF normalization presets were calculated with `base_stats.py` from one demonstration each, `insert_hole/demo/hdf5/0.hdf5` and `dual_bowl_place_stack/collect_force_nodepth/hdf5/0.hdf5`. Generate a new preset when changing the embodiment, coordinate convention or dataset.

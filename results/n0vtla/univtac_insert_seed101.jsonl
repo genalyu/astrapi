@@ -1,2 +1,0 @@
-{"suite":"UniVTAC","task":"insert_hole","seed":101,"mode":"n0","success":true,"actions":177,"physics_steps_including_reset":759,"seconds":64.88,"horizon":50,"stride":50,"rtc_delay":0}
-{"suite":"UniVTAC","task":"insert_hole","seed":101,"mode":"astra_n0","success":true,"actions":83,"physics_steps_including_reset":565,"seconds":67.18,"horizon":50,"stride":50,"rtc_delay":0,"planner_observation_steps":[0,50]}

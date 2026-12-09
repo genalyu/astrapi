@@ -4,3 +4,9 @@ __pycache__/
 build/
 dist/
 .venv/
+
+# Local evaluation outputs
+/results/
+/runs/
+*.log
+/*.jsonl
