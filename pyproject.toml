@@ -10,7 +10,7 @@ description = "Task-adapted rolling inference with Astra waypoints and pi flow p
 dependencies = ["numpy>=1.26,<2"]
 [project.optional-dependencies]
 pi = ["torch==2.7.1", "torchvision==0.22.1","transformers==4.53.2","jax==0.5.3","flax==0.10.2","orbax-checkpoint==0.11.13","tensorstore==0.1.74","ml-dtypes==0.4.1","augmax==0.4.1","chex==0.1.90","beartype==0.19.0","jaxtyping==0.2.36","numpydantic==1.6.9","pillow>=10","fsspec[gcs]","sentencepiece","filelock","tqdm-loggable","einops","safetensors","scipy","typing_extensions"]
-libero = ["robosuite==1.4.1", "mujoco==3.1.6","bddl==1.0.1","gym==0.25.2","easydict","cloudpickle","robomimic==0.2.0","numba==0.60.0","matplotlib","PyYAML"]
+libero = ["robosuite==1.4.1", "mujoco==3.1.6","bddl==1.0.1","gym==0.25.2","easydict","cloudpickle","numba==0.60.0","matplotlib","PyYAML"]
 [project.scripts]
 astrapi = "astrapi.inference:main"
 astrapi-patch-transformers = "astrapi.patch_transformers:main"

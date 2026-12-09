@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -38,6 +39,9 @@ def relay(endpoint):
         try:
             listener.listen(1)
             while True:
+                ready, _, _ = select.select([listener, sys.stdin.buffer], [], [])
+                if sys.stdin.buffer in ready:
+                    return
                 conn, _ = listener.accept()
                 with conn, conn.makefile("rb") as stream:
                     line = stream.readline(8 << 20)
