@@ -53,6 +53,9 @@ class LiberoAdapter:
             raise ValueError("anchor_gain must be in [0,1]")
         self.suite = benchmark.get_benchmark_dict()[config["suite"]]()
         self.env = None
+        if config.get("mode") == "astra_direct":
+            self.base_joint = False
+            return
         root = Path(os.path.expandvars(config["checkpoint"])).expanduser()
         self.device = config.get("device", "cuda:0")
         base = config.get("action_space") == "franka_joint"
