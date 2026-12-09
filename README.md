@@ -1,0 +1,67 @@
+# AstraPi
+
+AstraPi runs a chunked flow policy against a task adapter. It can sample plain π actions, condition a new chunk on already committed commands, or also condition on sparse future actions derived from Astra waypoints. The `astrapi` executable owns the episode clock and dispatch queue. The adapter owns observations, action units, the controller, success detection, and any pose-to-action conversion.
+
+## Install
+
+Use a dedicated Python 3.11 environment and a compatible NVIDIA driver. Clone this repository on the inference server. For the supplied LIBERO experiment:
+
+```sh
+git clone https://github.com/genalyu/astrapi.git
+cd astrapi
+python3.11 -m venv .venv
+. .venv/bin/activate
+pip install '.[pi,libero]'
+astrapi-patch-transformers
+git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git ../LIBERO
+git -C ../LIBERO checkout 8f1084e3132a39270c3a13ebe37270a43ece2a01
+export LIBERO_ROOT="$(cd ../LIBERO && pwd)"
+export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl JAX_PLATFORMS=cpu
+```
+
+The patch command installs five bundled inference files into Transformers 4.53.2 in that environment. PyTorch runs on CUDA. JAX supplies the model's support utilities. The LIBERO checkout supplies its Python environment code, assets and trusted benchmark initial states. The repository contains neither weights nor benchmark data.
+
+## LIBERO
+
+The adapter uses the 10-step π0.5 LIBERO checkpoint with two RGB views, 8 observed coordinates and 7 OSC commands. The tested PyTorch conversion is `sunshk/pi05_libero_pytorch` at Hugging Face revision `7f62302dc2543281ff4626cf12bb484111b7ed7d`. Prepare its files:
+
+```sh
+export ASTRAPI_CHECKPOINT="$PWD/../pi05_libero_weights"
+mkdir -p "$ASTRAPI_CHECKPOINT"
+base=https://huggingface.co/sunshk/pi05_libero_pytorch/resolve/7f62302dc2543281ff4626cf12bb484111b7ed7d
+for file in model.safetensors tokenizer.model; do
+  curl -fL --retry 3 "$base/$file" -o "$ASTRAPI_CHECKPOINT/$file"
+done
+curl -fL "$base/assets/physical-intelligence/libero/norm_stats.json" -o "$ASTRAPI_CHECKPOINT/norm_stats.json"
+(cd "$ASTRAPI_CHECKPOINT" && echo '407770ab14fd23bc79c4ae3dde42bf67da3847ed51a54a73fe6fc28da5a14b74  model.safetensors' | sha256sum -c -)
+astrapi configs/libero.json --mode pi --output pi.jsonl
+astrapi configs/libero.json --mode rtc --output rtc.jsonl
+astrapi configs/libero.json --mode astra_rtc --output astra.jsonl
+```
+
+`astra_rtc` additionally requires an authenticated Codex CLI with access to the configured Astra model. Each planning request sends the task, TCP state and two current images to that backend. The other modes run locally after installation. The JSON config selects suite, tasks, initial-state count, seed, horizon, stride, committed delay and step limit. Match the horizon and transforms to the checkpoint.
+
+RTC here uses hard flow inpainting of the committed prefix. The simulator dispatches that prefix while another thread samples the next chunk. It waits if the prefix runs out. The Astra adapter accepts absolute world poses, estimates the nominal trajectory with clipped OSC increments and the controller's translation and rotation scales, then conditions a second sample on the commands at selected frames. Hard constraints apply to action values; actual Cartesian tracking depends on dynamics and the newly sampled surrounding commands. Success comes from the simulator.
+
+If Astra is authenticated on a separate machine, run the bundled stdio worker there. An example with the inference server configured as the SSH alias `gpu`:
+
+```sh
+python -m astrapi.astra_worker ssh -T gpu '/path/to/venv/bin/python -m astrapi.astra_worker --listen /private/runtime/astra.sock'
+```
+
+Set `ASTRAPI_ASTRA_SOCKET=/private/runtime/astra.sock` on the inference server. The runtime directory must already exist. This transfers planning inputs over SSH and keeps login credentials on the worker. Simulation and π inference still run on the inference GPU.
+
+## Use another task or robot
+
+Set `adapter` in a JSON config to `your_module:YourAdapter`. Its constructor takes the config. Provide:
+
+- `reset(task, episode, seed) -> (state, sensors)` and `step(action) -> (state, sensors, success)`. Return observation snapshots suitable for concurrent inference.
+- `window(state, sensors, local_targets, committed) -> actions`, shaped `[horizon, action_dim]`. Use `astrapi.rolling.sample_window` with a compatible PyTorch policy and suitable input/output transforms. Preserve the committed commands exactly on output.
+- `plan(state, sensors, meta, turn) -> (guide, targets)` for Astra mode. Global action steps start at one. Targets are keyed by global step and interpreted by the adapter. Return `{"status":"move"}` with future targets or `{"status":"done"}` with an empty mapping. The adapter may call its planner through `astrapi.astra.request` or another backend.
+- `close()` releases the environment. Hardware adapters own actuator limits, feedback checks and stop behavior.
+
+The same executable runs all modes. A custom simulator or robot only needs its own adapter dependencies and model assets.
+
+## Upstream
+
+The π model, preprocessing and inference transforms are derived from [Physical Intelligence openpi](https://github.com/Physical-Intelligence/openpi). Source copyright notices and the Apache-2.0 license are retained. The bundled model patches include Hugging Face Transformers code. LIBERO and checkpoint assets are distributed by their respective projects.

@@ -1,0 +1,46 @@
+"""First-action conditioning for the noise-to-data rectified flow."""
+import math
+
+import torch
+
+
+def guided_sample(noise, velocity, num_steps, guide):
+    target, mask, mode, strength = guide[:4]
+    index = guide[4] if len(guide) == 5 else 0
+    if index is None:
+        index = slice(None)
+    elif type(index) is not int or not 0 <= index < noise.shape[1]:
+        raise ValueError("frame_index must be an integer within the action horizon")
+
+    if num_steps < 1 or mode not in ("hard", "soft"):
+        raise ValueError("Expected positive num_steps and hard or soft guidance")
+    if not math.isfinite(strength) or strength < 0:
+        raise ValueError("strength must be finite and nonnegative")
+    if target.shape != noise[:, index].shape or mask.shape != target.shape or mask.dtype != torch.bool:
+        raise ValueError("Expected target and boolean mask shaped [batch, action_dim]")
+    if not torch.isfinite(target).all() or not mask.flatten(1).any(dim=-1).all():
+        raise ValueError("Each guide requires a finite target and active coordinates")
+
+    # Match the upstream Euler operation order and floating-point timestep grid.
+    # In BF16 inference tiny timestep differences can change attention outputs.
+    dt = torch.tensor(-1.0 / num_steps, device=noise.device, dtype=torch.float32)
+    t = torch.ones((), device=noise.device, dtype=torch.float32)
+    x = noise
+    for step in range(num_steps):
+        time = t.expand(noise.shape[0])
+        if mode == "soft" and strength:
+            with torch.enable_grad():
+                x = x.detach().requires_grad_(True)
+                v = velocity(x, time)
+                clean_first = x[:, index] - t * v[:, index]
+                residual = (clean_first - target) * mask
+                gradient, = torch.autograd.grad(0.5 * residual.square().sum(), x)
+            x = x.detach() + dt * (v.detach() + strength * gradient)
+        else:
+            x = x + dt * velocity(x, time)
+        t = t + dt
+        if mode == "hard":
+            next_t = (num_steps - step - 1) / num_steps
+            fixed = (1 - next_t) * target + next_t * noise[:, index]
+            x[:, index] = torch.where(mask, fixed, x[:, index])
+    return x
