@@ -1,0 +1,4 @@
+{"suite": "libero_10", "task": 8, "instruction": "put both moka pots on the stove", "initial": 2, "seed": 7, "mode": "astra_direct", "model": "gpt-6.2-astra", "steps": 520, "calls": 55, "success": false, "seconds": 825.75}
+{"suite": "libero_goal", "task": 0, "instruction": "open the middle drawer of the cabinet", "initial": 0, "seed": 7, "mode": "astra_direct", "model": "gpt-6.2-astra", "steps": 300, "calls": 27, "success": false, "seconds": 368.66}
+{"suite": "libero_goal", "task": 5, "instruction": "push the plate to the front of the stove", "initial": 0, "seed": 7, "mode": "astra_direct", "model": "gpt-6.2-astra", "steps": 300, "calls": 55, "success": false, "seconds": 748.38}
+{"suite": "libero_goal", "task": 8, "instruction": "put the bowl on the plate", "initial": 0, "seed": 7, "mode": "astra_direct", "model": "gpt-6.2-astra", "steps": 62, "calls": 11, "success": true, "seconds": 154.44}
