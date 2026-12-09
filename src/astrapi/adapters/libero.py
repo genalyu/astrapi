@@ -54,6 +54,7 @@ class LiberoAdapter:
         load_model(model, str(root/"model.safetensors"), strict=True)
         model.eval().requires_grad_(False)
         stats = load(root)
+        self.latent_dim = cfg.action_dim
         self.policy = Policy(model, is_pytorch=True, pytorch_device=self.device, transforms=[
             LiberoInputs(cfg.model_type), T.Normalize(stats, use_quantiles=True),
             T.ResizeImages(224,224), T.TokenizePrompt(PaligemmaTokenizer(cfg.max_token_len,
@@ -96,9 +97,13 @@ class LiberoAdapter:
 
     def window(self, state, sensors, targets, committed):
         observation = {**sensors, "observation/state":state}
+        noise = None
+        if targets:
+            # Reuse the nominal sample's latent when imposing the OSC correction.
+            noise = torch.randn((self.config["horizon"], self.latent_dim), device=self.device).cpu().numpy()
         def sample(anchors):
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                return sample_window(self.policy, observation, self.config["horizon"], 7, anchors, committed)
+                return sample_window(self.policy, observation, self.config["horizon"], 7, anchors, committed, noise=noise)
         def exact_prefix(actions):
             result = actions.astype(float, copy=False)
             if len(committed):

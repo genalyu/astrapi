@@ -65,7 +65,7 @@ class RollingPlanner:
         return {"guide":guide, "window":chunk.tolist(), "last_step":max(points),
                 "observed_step":step, "anchor_steps":[step+i+1 for i in indices]}
 
-def sample_window(policy, observation, horizon, action_dim, anchors, committed, *, encode=np.asarray):
+def sample_window(policy, observation, horizon, action_dim, anchors, committed, *, encode=np.asarray, noise=None):
     """Sample in policy input units. encode converts environment rows to raw policy actions."""
     fixed = dict(anchors)
     fixed.update(enumerate(committed))
@@ -81,7 +81,8 @@ def sample_window(policy, observation, horizon, action_dim, anchors, committed, 
             mask[i] = True
         expected = np.asarray(encode(values))
         request["astra_guide"] = dict(action=expected, mask=mask, mode="hard")
-    actions = np.array(policy.infer(request)["actions"], copy=True)
+    result = policy.infer(request) if noise is None else policy.infer(request, noise=noise)
+    actions = np.array(result["actions"], copy=True)
     if actions.shape != (horizon, action_dim) or not np.isfinite(actions).all():
         raise ValueError("Invalid policy output")
     if fixed:
