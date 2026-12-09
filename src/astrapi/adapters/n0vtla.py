@@ -14,7 +14,7 @@ class TactileJointPolicy:
         self.model = native_policy._model
         self.horizon = self.model.config.action_horizon
         self.action_dim = action_dim
-        if (self.horizon, action_dim) not in ((50, 8), (16, 16)):
+        if (self.horizon, action_dim) not in ((50, 8), (16, 16), (50,10), (50,20)):
             raise ValueError("Expected the released single-arm or dual-arm joint policy")
 
     def window(self, state, sensors, targets, committed, *, noise=None):

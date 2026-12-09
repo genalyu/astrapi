@@ -40,21 +40,24 @@ class EpisodePolicy:
             buf = io.BytesIO()
             Image.fromarray(view).save(buf, format="JPEG")
             images.append(base64.b64encode(buf.getvalue()).decode())
+        field = "pose" if d in (10,20) else "joints"
+        layout = ("world XYZ, first two rotation-matrix columns, gripper opening in meters" if field == "pose"
+                  else "seven joint angles (rad) then gripper opening (m)")
         vector = dict(type="array", items=dict(type="number"), minItems=d, maxItems=d)
-        item = dict(type="object", properties=dict(step=dict(type="integer"), joints=vector),
-                    required=["step", "joints"], additionalProperties=False)
+        item = dict(type="object", properties=dict(step=dict(type="integer"), **{field:vector}),
+                    required=["step", field], additionalProperties=False)
         schema = dict(type="object", properties=dict(waypoints=dict(type="array", items=item)),
                       required=["waypoints"], additionalProperties=False)
-        prompt = (f"Task: {obs['prompt']}. Absolute observation step {step}, joint state {state.tolist()}. "
-                  "Each arm has seven joint angles (rad) then gripper opening (m). "
-                  "Give increasing absolute step numbers and reachable absolute joint targets "
+        prompt = (f"Task: {obs['prompt']}. Absolute observation step {step}, state {state.tolist()}. "
+                  f"Each arm uses {layout}. "
+                  "Give increasing absolute step numbers and reachable absolute targets "
                   f"through completion. First waypoint within {self.backend.horizon} steps. "
                   "Use camera images and current state. Preserve left/right ordering.")
         result = request(self.socket, dict(prompt=prompt, schema=schema, images=images))
         points = {}
         previous = step
         for entry in result["waypoints"]:
-            row = np.asarray(entry["joints"], dtype=np.float32)
+            row = np.asarray(entry[field], dtype=np.float32)
             idx = entry["step"]
             if type(idx) is not int or idx <= previous or row.shape != (d,) or not np.isfinite(row).all():
                 raise ValueError("Invalid joint waypoint")
@@ -76,12 +79,14 @@ class EpisodePolicy:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--config", required=True, choices=["sim_single_arm_tactile","sim_dual_arm_tactile"])
+    ap.add_argument("--config", required=True, choices=["sim_single_arm_tactile","sim_dual_arm_tactile","vtla_tactile_posttrain"])
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--addr", default="tcp://127.0.0.1:5556")
     ap.add_argument("--astra-socket")
+    ap.add_argument("--arms", type=int, choices=(1,2))
+    ap.add_argument("--stats")
     args = ap.parse_args()
-    native, dim, views = load_policy(args.ckpt, args.config)
+    native, dim, views = load_policy(args.ckpt, args.config, args.stats, args.arms)
     policy = EpisodePolicy(TactileJointPolicy(native, dim), args.astra_socket)
     try:
         serve(policy, args.addr, views, dim)
