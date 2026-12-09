@@ -1,0 +1,2 @@
+{"task": 8, "episode": 2, "mode": "astra_rtc", "seed": 7, "steps": 376, "success": true, "anchors_in_windows": 64, "seconds": 56.519, "planner_model": "qwen4-max", "planner_observation_steps": [0, 5, 124, 129, 289, 323]}
+{"task": 8, "episode": 6, "mode": "astra_rtc", "seed": 7, "steps": 392, "success": true, "anchors_in_windows": 80, "seconds": 60.103, "planner_model": "qwen4-max", "planner_observation_steps": [0, 5, 90, 124, 249, 296, 316]}
