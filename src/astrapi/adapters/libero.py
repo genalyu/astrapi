@@ -30,6 +30,7 @@ def joint_outputs(data):
 
 class LiberoAdapter:
     joint_anchors = False
+    joint_control = False
     window_action_dim = 7
 
     def __init__(self, config):
@@ -54,6 +55,11 @@ class LiberoAdapter:
         self.joint_anchors = config.get("astra_anchor_space", "tcp") == "franka_joint"
         if self.joint_anchors and config.get("action_space") != "franka_joint":
             raise ValueError("Joint anchors require the Franka joint policy")
+        self.joint_control = config.get("execution_controller") == "joint_position"
+        if self.joint_control:
+            if not self.joint_anchors:
+                raise ValueError("Joint execution requires Franka joint anchors")
+            self.window_action_dim = 8
         self.config = config
         self.suite = benchmark.get_benchmark_dict()[config["suite"]]()
         self.env = None
@@ -86,7 +92,8 @@ class LiberoAdapter:
         task = self.suite.get_task(task_id)
         self.prompt = task.language
         bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
-        self.env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256)
+        self.env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256,
+                                      controller="JOINT_POSITION" if self.joint_control else "OSC_POSE")
         self.env.seed(seed)
         self.env.reset()
         # Upstream LIBERO init files contain NumPy arrays serialized with torch.
@@ -94,10 +101,15 @@ class LiberoAdapter:
         initial = torch.load(states, map_location="cpu", weights_only=False)[episode]
         obs = self.env.set_init_state(initial)
         for _ in range(10):
-            obs, _, _, _ = self.env.step([0.,0.,0.,0.,0.,0.,-1.])
+            obs, _, _, _ = self.env.step([0.] * (7 if self.joint_control else 6) + [-1.])
         torch.manual_seed(seed + episode)
         ctrl = self.env.env.robots[0].controller
         ctrl.update(force=True)
+        if self.joint_control:
+            # Robosuite's standard action path normally interprets each row as a delta.
+            # Its explicit set_qpos argument uses the same PD loop with absolute targets.
+            delta_set_goal = ctrl.set_goal
+            ctrl.set_goal = lambda q: delta_set_goal(q, set_qpos=np.asarray(q))
         self.site_offset = Rotation.from_quat(obs["robot0_eef_quat"]).inv()*Rotation.from_matrix(ctrl.ee_ori_mat)
         self.previous_window = None
         self.tick = 0
@@ -127,6 +139,25 @@ class LiberoAdapter:
         return state, sensors
 
     def step(self, action):
+        if self.joint_control:
+            command = np.r_[action[:7], np.clip(2*action[7]-1, -1, 1)]
+            obs, _, done, _ = self.env.step(command.tolist())
+            ctrl = self.env.env.robots[0].controller
+            np.testing.assert_allclose(ctrl.goal_qpos, action[:7], atol=1e-6, rtol=0)
+            self.tick += 1
+            state, sensors = self.pack(obs)
+            if self.tick in self.targets:
+                goal = self.targets.pop(self.tick)
+                np.testing.assert_allclose(action[:7], goal[:7], atol=1e-6, rtol=0)
+                joint_error = sensors["joint_state"][:7] - goal[:7]
+                tcp = self.ik.forward(sensors["qpos"], goal[:7])
+                diff = error(tcp, state)
+                dist, angle = np.linalg.norm(diff[:3]), np.linalg.norm(diff[3:])
+                self.anchor_checks.append(dict(step=self.tick, joint_error_rad=joint_error.tolist(),
+                    position_error_m=float(dist), orientation_error_rad=float(angle),
+                    passed=bool(dist <= self.config.get("position_tolerance_m", 0.005) and
+                                angle <= self.config.get("orientation_tolerance_rad", np.deg2rad(3)))))
+            return state, sensors, bool(done)
         if self.config.get("mode") != "astra_direct":
             ctrl = self.env.env.robots[0].controller
             ctrl.update(force=True)
@@ -169,7 +200,7 @@ class LiberoAdapter:
 
     def set_execution_targets(self, points):
         # The old schedule has already governed the concurrently dispatched RTC prefix.
-        if self.joint_anchors:
+        if self.joint_anchors and not self.joint_control:
             qpos = self.env.env.sim.data.qpos.copy()
             points = {s: np.r_[self.ik.forward(qpos, row[:7]), 2*row[7]-1] for s,row in points.items()}
         self.targets = {s:np.asarray(p,dtype=float) for s,p in points.items() if s>self.tick}
@@ -177,6 +208,16 @@ class LiberoAdapter:
     def window(self,state,sensors,targets,committed):
         h = self.config["horizon"]
         dim = 8 if self.base_joint else 7
+        if self.joint_control:
+            obs = {**sensors, "observation/state": sensors["joint_state"]}
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                rows = sample_window(self.policy, obs, h, dim, targets, committed, condition_first=bool(targets))
+            rows = np.asarray(rows, dtype=float)
+            if len(committed):
+                rows[:len(committed)] = committed
+            for i, target in targets.items():
+                rows[i] = target
+            return rows
         pose_prefix = np.asarray(committed, dtype=float).reshape(-1, 7)
         tick = sensors["observed_step"]
         committed = np.empty((0, dim))
