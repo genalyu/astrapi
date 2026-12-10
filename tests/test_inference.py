@@ -39,6 +39,21 @@ class InferenceTests(unittest.TestCase):
                     self.assertEqual(env.trace[5], [1,0])
                     self.assertEqual(env.trace[10], [1,1])
 
+    def test_missed_anchor_is_reported_through_task_completion(self):
+        class TrackingEnvironment(Environment):
+            def step(self, action):
+                state = super().step(action)
+                if len(self.trace) == 6:
+                    self.anchor_checks = [{"step": 6, "passed": False, "position_error_m": 0.007}]
+                return state
+
+        env = TrackingEnvironment()
+        result = run_episode(env, dict(mode="astra_rtc", horizon=8, action_dim=2,
+            stride=4, delay=1, seed=0, max_steps=20), 0, 0)
+        self.assertEqual(result["anchor_checks"], env.anchor_checks)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["steps"], 11)
+
     def test_mismatched_prefix_rejected_before_advancing(self):
         q = RTCQueue(8,2,4,1)
         q.accept(dict(observed_step=0, last_step=12, window=np.zeros((8,2))))

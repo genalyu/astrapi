@@ -95,7 +95,6 @@ class LiberoAdapter:
         ctrl = self.env.env.robots[0].controller
         ctrl.update(force=True)
         self.site_offset = Rotation.from_quat(obs["robot0_eef_quat"]).inv()*Rotation.from_matrix(ctrl.ee_ori_mat)
-        self.anchor_missed = False
         self.previous_window = None
         self.tick = 0
         self.targets = {}
@@ -162,8 +161,6 @@ class LiberoAdapter:
                           angle <= self.config.get("orientation_tolerance_rad",np.deg2rad(3)))
             self.anchor_checks.append(dict(step=due,position_error_m=float(dist),
                                           orientation_error_rad=float(angle),passed=passed))
-            if not passed:
-                self.anchor_missed = True
         return *self.pack(obs), bool(done)
 
     def set_execution_targets(self, points):
