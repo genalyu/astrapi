@@ -14,7 +14,6 @@
   "delay": 1,
   "max_steps": 520,
   "checkpoint": "${PI05_BASE_CHECKPOINT}",
-  "anchor_gain": 0.2,
   "stage_instructions": true,
   "skill_phrasing": true,
   "initial_state_start": 2,

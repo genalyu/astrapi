@@ -65,9 +65,10 @@ class RollingPlanner:
             imgs = policy.condition_observation(imgs, guide, boundary)
         chunk = policy.window(q, imgs, indices, prefix)
         return {"guide":guide, "window":chunk.tolist(), "last_step":max(points),
+                "target_poses":{s:v for s,v in points.items() if s>boundary},
                 "observed_step":step, "anchor_steps":[step+i+1 for i in indices]}
 
-def sample_window(policy, observation, horizon, action_dim, anchors, committed, *, encode=np.asarray, noise=None):
+def sample_window(policy, observation, horizon, action_dim, anchors, committed, *, encode=np.asarray, noise=None, condition_first=False):
     """Sample in policy input units. encode converts environment rows to raw policy actions."""
     fixed = dict(anchors)
     fixed.update(enumerate(committed))
@@ -82,7 +83,7 @@ def sample_window(policy, observation, horizon, action_dim, anchors, committed, 
             values[i] = row
             mask[i] = True
         expected = np.asarray(encode(values))
-        request["astra_guide"] = dict(action=expected, mask=mask, mode="hard")
+        request["astra_guide"] = dict(action=expected, mask=mask, mode="hard_pose" if condition_first else "hard")
     result = policy.infer(request) if noise is None else policy.infer(request, noise=noise)
     actions = np.array(result["actions"], copy=True)
     if actions.shape != (horizon, action_dim) or not np.isfinite(actions).all():

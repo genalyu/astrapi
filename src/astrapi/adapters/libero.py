@@ -5,6 +5,7 @@ from pathlib import Path
 import base64
 import io
 import sys
+from astrapi.adapters.pose_constraints import JointIK, OSCProjection, error
 from astrapi.astra import request
 from astrapi.astra_worker import generate
 import numpy as np
@@ -48,9 +49,6 @@ class LiberoAdapter:
                 os.environ["LIBERO_CONFIG_PATH"] = str(location)
         from libero.libero import benchmark
         self.config = config
-        self.anchor_gain = float(config.get("anchor_gain", 1.0))
-        if not 0 <= self.anchor_gain <= 1:
-            raise ValueError("anchor_gain must be in [0,1]")
         self.suite = benchmark.get_benchmark_dict()[config["suite"]]()
         self.env = None
         if config.get("mode") == "astra_direct":
@@ -65,6 +63,7 @@ class LiberoAdapter:
         load_model(model, str(root/"model.safetensors"), strict=True)
         model.eval().requires_grad_(False)
         stats = load(root/"assets/franka" if base else root)
+        self.action_stats = stats["actions"]
         self.base_joint = base
         delta_mask = T.make_bool_mask(7,-1)
         self.latent_dim = cfg.action_dim
@@ -92,6 +91,15 @@ class LiberoAdapter:
             obs, _, _, _ = self.env.step([0.,0.,0.,0.,0.,0.,-1.])
         torch.manual_seed(seed + episode)
         ctrl = self.env.env.robots[0].controller
+        ctrl.update(force=True)
+        self.site_offset = Rotation.from_quat(obs["robot0_eef_quat"]).inv()*Rotation.from_matrix(ctrl.ee_ori_mat)
+        self.anchor_missed = False
+        self.tick = 0
+        self.targets = {}
+        self.segment = None
+        self.anchor_checks = []
+        if self.base_joint:
+            self.ik = JointIK(self.env.env.sim,ctrl,self.site_offset)
         self.scale = np.asarray(ctrl.output_max) / np.asarray(ctrl.input_max)
         return self.pack(obs)
 
@@ -105,6 +113,7 @@ class LiberoAdapter:
             ctrl = self.env.env.robots[0].controller
             ctrl.update(force=True)
             closure = np.clip(1.0 - abs(np.diff(state[-2:])[0])/0.08,0,1)
+            sensors["qpos"] = self.env.env.sim.data.qpos.copy()
             sensors["joint_state"] = np.r_[ctrl.joint_pos.copy(),closure]
             sensors["jacobian"] = ctrl.J_full.copy()
         sensors["prompt"] = self.prompt
@@ -116,69 +125,65 @@ class LiberoAdapter:
             ctrl.update(force=True)
             twist = ctrl.J_full @ (action[:7] - ctrl.joint_pos)
             action = np.r_[np.clip(twist/self.scale,-1,1),np.clip(2*action[7]-1,-1,1)]
+        due = min(self.targets,default=None)
+        if due is not None:
+            goal = self.targets[due]
+            ctrl = self.env.env.robots[0].controller
+            ctrl.update(force=True)
+            actual = np.r_[ctrl.ee_pos,(Rotation.from_matrix(ctrl.ee_ori_mat)*self.site_offset.inv()).as_rotvec()]
+            if self.segment is None or self.segment[0] != due or not np.array_equal(self.segment[1],goal):
+                self.segment = due,goal.copy(),self.tick,actual.copy()
+            _,_,origin_tick,origin = self.segment
+            left = due-self.tick
+            # Track a bounded corridor between anchors. Shrink the permitted position
+            # and orientation deviations to zero ahead of the measured deadline.
+            travel = max(1,due-origin_tick-4)
+            f = min(1.,(self.tick+1-origin_tick)/travel)
+            ref_rot = Rotation.from_rotvec(f*error(goal,origin)[3:])*Rotation.from_rotvec(origin[3:6])
+            ref = np.r_[(1-f)*origin[:3]+f*goal[:3],ref_rot.as_rotvec()]
+            delta = error(ref,actual)
+            servo = (2.8*delta-0.035*np.r_[ctrl.ee_pos_vel,ctrl.ee_ori_vel])/self.scale
+            radius = np.minimum(np.ones(6),np.r_[np.full(3,0.012),np.full(3,0.08)]/self.scale)
+            freedom = radius * min(1.,max(0.,(left-5)/5.))
+            command = np.clip(action[:6],servo-freedom,servo+freedom)
+            action = np.r_[np.clip(command,-1,1),goal[6] if left==1 else action[6]]
         obs, _, done, _ = self.env.step(action.tolist())
+        self.tick += 1
+        if due == self.tick:
+            actual = np.r_[obs["robot0_eef_pos"],Rotation.from_quat(obs["robot0_eef_quat"]).as_rotvec()]
+            diff = error(self.targets.pop(due),actual)
+            dist,angle = np.linalg.norm(diff[:3]),np.linalg.norm(diff[3:])
+            passed = bool(dist <= self.config.get("position_tolerance_m",0.005) and
+                          angle <= self.config.get("orientation_tolerance_rad",np.deg2rad(3)))
+            self.anchor_checks.append(dict(step=due,position_error_m=float(dist),
+                                          orientation_error_rad=float(angle),passed=passed))
+            if not passed:
+                self.anchor_missed = True
         return *self.pack(obs), bool(done)
 
-    def window(self, state, sensors, targets, committed):
-        if self.base_joint:
-            return self.joint_window(state,sensors,targets,committed)
-        observation = {**sensors, "observation/state":state}
-        noise = None
-        if targets:
-            # Reuse the nominal sample's latent when imposing the OSC correction.
-            noise = torch.randn((self.config["horizon"], self.latent_dim), device=self.device).cpu().numpy()
-        def sample(anchors):
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                return sample_window(self.policy, observation, self.config["horizon"], 7, anchors, committed, noise=noise)
-        def exact_prefix(actions):
-            result = actions.astype(float, copy=False)
-            if len(committed):
-                np.testing.assert_allclose(result[:len(committed)], committed, atol=1e-5, rtol=0)
-                result[:len(committed)] = committed
-            return result
+    def set_execution_targets(self, points):
+        # The old schedule has already governed the concurrently dispatched RTC prefix.
+        self.targets = {s:np.asarray(p,dtype=float) for s,p in points.items() if s>self.tick}
 
-        raw = exact_prefix(sample({}))
-        if not targets:
-            return raw
-        # Convert absolute world poses to local OSC commands using the nominal pi rollout.
-        # Tracking dynamics make endpoint position approximate; reobserve every stride.
-        pos, rot = state[:3].copy(), Rotation.from_rotvec(state[3:6])
-        anchors = {}
-        for i, row in enumerate(raw):
-            if i in targets:
-                goal = targets[i]
-                delta = np.r_[goal[:3]-pos, (Rotation.from_rotvec(goal[3:6])*rot.inv()).as_rotvec()]
-                correction = np.r_[np.clip(delta/self.scale,-1,1), goal[6]]
-                row = row + self.anchor_gain * (correction - row)
-                anchors[i] = row
-            step = np.clip(row[:6],-1,1)*self.scale
-            pos += step[:3]
-            rot = Rotation.from_rotvec(step[3:])*rot
-        return exact_prefix(sample(anchors))
-
-    def joint_window(self, state, sensors, targets, committed):
-        q = sensors["joint_state"]
-        jac = sensors["jacobian"]
-        obs = {**sensors,"observation/state":q}
+    def window(self,state,sensors,targets,committed):
         h = self.config["horizon"]
-        noise = torch.randn((h,self.latent_dim),device=self.device).cpu().numpy() if targets else None
-        def sample(anchors):
-            with torch.autocast("cuda",dtype=torch.bfloat16):
-                rows = sample_window(self.policy,obs,h,8,anchors,committed,noise=noise).astype(float)
-            if len(committed):
-                rows[:len(committed)] = committed
-            return rows
-        nominal = sample({})
-        if not targets:
-            return nominal
-        anchors = {}
-        inverse = jac.T @ np.linalg.inv(jac @ jac.T + 0.001*np.eye(6))
-        for i, pose in targets.items():
-            twist = np.r_[pose[:3]-state[:3],
-                          (Rotation.from_rotvec(pose[3:6])*Rotation.from_rotvec(state[3:6]).inv()).as_rotvec()]
-            goal = np.r_[q[:7]+inverse@twist, (pose[6]+1)/2]
-            anchors[i] = nominal[i] + self.anchor_gain*(goal-nominal[i])
-        return sample(anchors)
+        dim = 8 if self.base_joint else 7
+        obs = {**sensors,"observation/state":sensors["joint_state"] if self.base_joint else state}
+        with torch.autocast("cuda",dtype=torch.bfloat16):
+            if targets and not self.base_joint:
+                prefix = np.asarray(committed,dtype=float).reshape(-1,dim)
+                obs["pose_projector"] = OSCProjection(state,self.scale,targets,prefix,self.action_stats)
+                rows = self.policy.infer(obs)["actions"]
+            else:
+                anchors = {i:self.ik.solve(sensors["qpos"],pose) for i,pose in targets.items()}
+                rows = sample_window(self.policy,obs,h,dim,anchors,committed,condition_first=bool(targets))
+        rows = np.asarray(rows,dtype=float)
+        if rows.shape != (h,dim) or not np.isfinite(rows).all():
+            raise ValueError("Invalid constrained policy output")
+        if len(committed):
+            np.testing.assert_allclose(rows[:len(committed)],committed,atol=1e-5,rtol=0)
+            rows[:len(committed)] = committed
+        return rows
 
     def plan(self, state, sensors, meta, turn):
         images = []

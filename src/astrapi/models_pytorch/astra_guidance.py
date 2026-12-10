@@ -5,7 +5,13 @@ import torch
 
 
 def guided_sample(noise, velocity, num_steps, guide):
+    if callable(guide):
+        return projected_flow(noise, velocity, num_steps, guide)
     target, mask, mode, strength = guide[:4]
+    if mode == "hard_pose":
+        if target.shape != noise.shape or mask.shape != target.shape or mask.dtype != torch.bool:
+            raise ValueError("Expected a dense pose constraint")
+        return projected_flow(noise,velocity,num_steps,lambda x: torch.where(mask,target,x))
     index = guide[4] if len(guide) == 5 else 0
     if index is None:
         index = slice(None)
@@ -43,4 +49,18 @@ def guided_sample(noise, velocity, num_steps, guide):
             next_t = (num_steps - step - 1) / num_steps
             fixed = (1 - next_t) * target + next_t * noise[:, index]
             x[:, index] = torch.where(mask, fixed, x[:, index])
+    return x
+
+def projected_flow(noise, velocity, num_steps, project):
+    """Condition the first model evaluation and project each estimated clean endpoint."""
+    if num_steps < 1:
+        raise ValueError("num_steps must be positive")
+    start = 0.99
+    x = start*noise + (1-start)*project(torch.zeros_like(noise))
+    for i in range(num_steps):
+        t = start*(num_steps-i)/num_steps
+        next_t = start*(num_steps-i-1)/num_steps
+        v = velocity(x,torch.full((noise.shape[0],),t,device=noise.device))
+        clean = project(x-t*v)
+        x = clean if not next_t else clean + (next_t/t)*(x-clean)
     return x

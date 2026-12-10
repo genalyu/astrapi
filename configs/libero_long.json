@@ -22,6 +22,5 @@
   "stride": 5,
   "delay": 1,
   "max_steps": 520,
-  "checkpoint": "${ASTRAPI_CHECKPOINT}",
-  "anchor_gain": 0.2
+  "checkpoint": "${ASTRAPI_CHECKPOINT}"
 }

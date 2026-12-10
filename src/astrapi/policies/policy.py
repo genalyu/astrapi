@@ -68,6 +68,7 @@ class Policy(BasePolicy):
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        projector = inputs.pop("pose_projector", None)
         guide = inputs.pop("astra_guide", None)
         if guide is not None:
             if not self._is_pytorch_model:
@@ -108,6 +109,10 @@ class Policy(BasePolicy):
                 float(guide.get("strength", 1.0)),
                 None if dense else guide.get("frame_index", 0),
             )
+        if projector is not None:
+            if guide is not None or not self._is_pytorch_model:
+                raise ValueError("Pose projection requires a single PyTorch constraint")
+            sample_kwargs["astra_guide"] = projector
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 
