@@ -29,6 +29,8 @@ def joint_outputs(data):
 
 
 class LiberoAdapter:
+    window_action_dim = 7
+
     def __init__(self, config):
         if config.get("libero_root"):
             source = Path(os.path.expandvars(config["libero_root"])).expanduser().resolve()
@@ -94,6 +96,7 @@ class LiberoAdapter:
         ctrl.update(force=True)
         self.site_offset = Rotation.from_quat(obs["robot0_eef_quat"]).inv()*Rotation.from_matrix(ctrl.ee_ori_mat)
         self.anchor_missed = False
+        self.previous_window = None
         self.tick = 0
         self.targets = {}
         self.segment = None
@@ -116,15 +119,17 @@ class LiberoAdapter:
             sensors["qpos"] = self.env.env.sim.data.qpos.copy()
             sensors["joint_state"] = np.r_[ctrl.joint_pos.copy(),closure]
             sensors["jacobian"] = ctrl.J_full.copy()
+        sensors["observed_step"] = self.tick
         sensors["prompt"] = self.prompt
         return state, sensors
 
     def step(self, action):
-        if self.base_joint:
+        if self.config.get("mode") != "astra_direct":
             ctrl = self.env.env.robots[0].controller
             ctrl.update(force=True)
-            twist = ctrl.J_full @ (action[:7] - ctrl.joint_pos)
-            action = np.r_[np.clip(twist/self.scale,-1,1),np.clip(2*action[7]-1,-1,1)]
+            actual_rot = Rotation.from_matrix(ctrl.ee_ori_mat) * self.site_offset.inv()
+            actual = np.r_[ctrl.ee_pos, actual_rot.as_rotvec()]
+            action = np.r_[np.clip(error(action, actual) / self.scale, -1, 1), action[6]]
         due = min(self.targets,default=None)
         if due is not None:
             goal = self.targets[due]
@@ -168,11 +173,28 @@ class LiberoAdapter:
     def window(self,state,sensors,targets,committed):
         h = self.config["horizon"]
         dim = 8 if self.base_joint else 7
+        pose_prefix = np.asarray(committed, dtype=float).reshape(-1, 7)
+        tick = sensors["observed_step"]
+        committed = np.empty((0, dim))
+        if len(pose_prefix):
+            old_tick, old_native, old_poses = self.previous_window
+            offset = tick - old_tick
+            end = offset + len(pose_prefix)
+            np.testing.assert_array_equal(old_poses[offset:end], pose_prefix)
+            committed = old_native[offset:end]
+        projection_state = state.copy()
+        if len(committed) and not self.base_joint:
+            # Integrating the cached native prefix must end at its committed world pose.
+            projection_state[:3] = pose_prefix[-1,:3] - (committed[:,:3]*self.scale[:3]).sum(axis=0)
+            rotation = Rotation.from_rotvec(pose_prefix[-1,3:6])
+            for row in reversed(committed):
+                rotation = Rotation.from_rotvec(-row[3:6]*self.scale[3:]) * rotation
+            projection_state[3:6] = rotation.as_rotvec()
         obs = {**sensors,"observation/state":sensors["joint_state"] if self.base_joint else state}
         with torch.autocast("cuda",dtype=torch.bfloat16):
             if targets and not self.base_joint:
                 prefix = np.asarray(committed,dtype=float).reshape(-1,dim)
-                obs["pose_projector"] = OSCProjection(state,self.scale,targets,prefix,self.action_stats)
+                obs["pose_projector"] = OSCProjection(projection_state,self.scale,targets,prefix,self.action_stats)
                 rows = self.policy.infer(obs)["actions"]
             else:
                 anchors = {i:self.ik.solve(sensors["qpos"],pose) for i,pose in targets.items()}
@@ -183,7 +205,29 @@ class LiberoAdapter:
         if len(committed):
             np.testing.assert_allclose(rows[:len(committed)],committed,atol=1e-5,rtol=0)
             rows[:len(committed)] = committed
-        return rows
+        poses = np.empty((h, 7))
+        poses[:len(pose_prefix)] = pose_prefix
+        current = pose_prefix[-1] if len(pose_prefix) else state
+        for i in range(len(pose_prefix), h):
+            row = rows[i]
+            if self.base_joint:
+                tcp = self.ik.forward(sensors["qpos"], row[:7])
+                pose = np.r_[tcp, np.clip(2*row[7]-1, -1, 1)]
+            else:
+                delta = np.clip(row[:6], -1, 1)*self.scale
+                rotation = Rotation.from_rotvec(delta[3:]) * Rotation.from_rotvec(current[3:6])
+                pose = np.r_[current[:3]+delta[:3], rotation.as_rotvec(), np.clip(row[6], -1, 1)]
+            # Sampling already enforced the anchor in native coordinates. Preserve
+            # its original world-frame representation across IK/FK and rotvec roundoff.
+            if i in targets:
+                diff = error(targets[i], pose)
+                if np.linalg.norm(diff[:3]) > 0.00101 or np.linalg.norm(diff[3:]) > 0.0101:
+                    raise ValueError("Native action sequence misses its world-frame anchor")
+                pose = targets[i]
+            poses[i] = pose
+            current = poses[i]
+        self.previous_window = tick, rows, poses.copy()
+        return poses
 
     def plan(self, state, sensors, meta, turn):
         images = []

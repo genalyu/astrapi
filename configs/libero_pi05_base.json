@@ -9,7 +9,7 @@
   "episodes": 1,
   "seed": 7,
   "horizon": 50,
-  "action_dim": 8,
+  "action_dim": 7,
   "stride": 5,
   "delay": 1,
   "max_steps": 520,

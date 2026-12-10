@@ -16,7 +16,7 @@ def run_episode(adapter, config, task, index):
     mode = config["mode"]
     if mode not in ("pi", "rtc", "astra_rtc"):
         raise ValueError(f"Unknown mode {mode}")
-    horizon, dim = config["horizon"], config["action_dim"]
+    horizon, dim = config["horizon"], getattr(adapter, "window_action_dim", config["action_dim"])
     queue = RTCQueue(horizon, dim, config["stride"], 0 if mode == "pi" else config["delay"])
     planner = RollingPlanner(adapter.plan, horizon, dim) if mode == "astra_rtc" else None
     episode = uuid.uuid4().hex

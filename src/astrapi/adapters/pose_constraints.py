@@ -21,13 +21,16 @@ class JointIK:
         ids = [np.flatnonzero(self.model.jnt_qposadr == i).item() for i in self.indices]
         self.bounds = self.model.jnt_range[ids].T
 
-    def solve(self, qpos, target):
+    def forward(self, qpos, joints):
         self.data.qpos[:] = qpos
+        self.data.qpos[self.indices] = joints
+        self.mj.mj_kinematics(self.model, self.data)
+        rotation = Rotation.from_matrix(self.data.site_xmat[self.site].reshape(3, 3))
+        return np.r_[self.data.site_xpos[self.site], (rotation * self.offset.inv()).as_rotvec()]
+
+    def solve(self, qpos, target):
         def residual(q):
-            self.data.qpos[self.indices] = q
-            self.mj.mj_kinematics(self.model,self.data)
-            rot = Rotation.from_matrix(self.data.site_xmat[self.site].reshape(3,3))
-            return error(target,np.r_[self.data.site_xpos[self.site],(rot*self.offset.inv()).as_rotvec()])
+            return error(target, self.forward(qpos, q))
         seed = qpos[self.indices]
         def objective(q):
             return np.r_[residual(q),0.0001*(q-seed)]
