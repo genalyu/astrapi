@@ -35,9 +35,9 @@ done
 curl -fL "$base/assets/physical-intelligence/libero/norm_stats.json" -o "$ASTRAPI_CHECKPOINT/norm_stats.json"
 (cd "$ASTRAPI_CHECKPOINT" && echo '407770ab14fd23bc79c4ae3dde42bf67da3847ed51a54a73fe6fc28da5a14b74  model.safetensors' | sha256sum -c -)
 mkdir -p results
-astrapi configs/libero.json --mode pi --output results/pi.jsonl
-astrapi configs/libero.json --mode rtc --output results/rtc.jsonl
-astrapi configs/libero.json --mode astra_rtc --output results/astra.jsonl
+astrapi /path/to/task.json --mode pi --output results/pi.jsonl
+astrapi /path/to/task.json --mode rtc --output results/rtc.jsonl
+astrapi /path/to/task.json --mode astra_rtc --output results/astra.jsonl
 ```
 
 `astra_rtc` additionally requires an authenticated Codex CLI with access to the configured Astra model. Each planning request sends the task, TCP state and two current images to that backend. The other modes run locally after installation. The JSON config selects suite, tasks, initial-state count, seed, horizon, stride, committed delay and step limit. Match the horizon and transforms to the checkpoint.
@@ -54,7 +54,6 @@ python -m astrapi.astra_worker ssh -T gpu '/path/to/venv/bin/python -m astrapi.a
 
 Set `ASTRAPI_ASTRA_SOCKET=/private/runtime/astra.sock` on the inference server. The runtime directory must already exist. This transfers planning inputs over SSH and keeps login credentials on the worker. Simulation and π inference still run on the inference GPU.
 
-For the hard-task comparison, `configs/libero_long.json` screens all ten LIBERO-Long tasks, and `configs/libero90_challenge.json` selects eight LIBERO-90 tasks. Both use 520 steps. `initial_state_start` selects the first benchmark initial-state index. The challenge config also enables `stage_instructions`: Astra writes a phase instruction up to each scheduled waypoint, and π receives the instruction for the first uncommitted step. Set `skill_phrasing` to request a single task-style instruction across the approach, grasp, transport and release phases of an object-level skill. All modes use the same simulator success predicate, checkpoint and cameras.
 
 ## Use another task or robot
 
@@ -74,8 +73,8 @@ The π model, preprocessing and inference transforms are derived from [Physical 
 ## Additional inference entry points
 
 - For direct numeric Astra control, set `LIBERO_ROOT` and `ASTRAPI_ASTRA_SOCKET`, then run `python -m astrapi.libero_direct results/direct --suite libero_goal --task 8 --initial 0 --budget 300`. Use a fresh output directory for each run.
-- For frozen π0.5 base, set `PI05_BASE_CHECKPOINT` to the converted base checkpoint directory and `PALIGEMMA_TOKENIZER` to the tokenizer file. Run `astrapi configs/libero_pi05_base.json` using the same LIBERO setup above.
+- For frozen π0.5 base, set `PI05_BASE_CHECKPOINT` to the converted base checkpoint directory and `PALIGEMMA_TOKENIZER` to the tokenizer file.
 - To use Qwen4-Max as the LIBERO planner, set `planner_model` to `qwen4-max` in an `astra_rtc` config and provide `DASHSCOPE_API_KEY` in the environment.
 - For N0-VTLA on UniVTAC and NeoSim, see the [simulation setup and calibration instructions](examples/n0vtla/README.md).
 
-For the Franka base policy, `configs/libero_goal_bowl_joint_anchors.json` runs LIBERO-Goal task 8 with initial state 0 and seed 7. Set the same checkpoint, tokenizer, LIBERO and Astra worker environment variables as for the base policy, then run `astrapi configs/libero_goal_bowl_joint_anchors.json`. With `astra_anchor_space: franka_joint`, Astra observes the current joints and returns seven absolute joint angles in radians plus gripper closure (0 open, 1 closed). The policy conditions directly on those rows. Forward kinematics supplies world TCP targets to the existing LIBERO OSC executor; measured anchor errors refer to TCP tracking.
+With `astra_anchor_space: franka_joint`, Astra observes the current joints and returns seven absolute joint angles in radians plus gripper closure (0 open, 1 closed). The policy conditions directly on those rows. Forward kinematics supplies world TCP targets to the existing LIBERO OSC executor; measured anchor errors refer to TCP tracking.
