@@ -29,6 +29,7 @@ def joint_outputs(data):
 
 
 class LiberoAdapter:
+    joint_anchors = False
     window_action_dim = 7
 
     def __init__(self, config):
@@ -50,6 +51,9 @@ class LiberoAdapter:
                     assets=str(package/"assets"), datasets=str(source/"datasets"))))
                 os.environ["LIBERO_CONFIG_PATH"] = str(location)
         from libero.libero import benchmark
+        self.joint_anchors = config.get("astra_anchor_space", "tcp") == "franka_joint"
+        if self.joint_anchors and config.get("action_space") != "franka_joint":
+            raise ValueError("Joint anchors require the Franka joint policy")
         self.config = config
         self.suite = benchmark.get_benchmark_dict()[config["suite"]]()
         self.env = None
@@ -165,6 +169,9 @@ class LiberoAdapter:
 
     def set_execution_targets(self, points):
         # The old schedule has already governed the concurrently dispatched RTC prefix.
+        if self.joint_anchors:
+            qpos = self.env.env.sim.data.qpos.copy()
+            points = {s: np.r_[self.ik.forward(qpos, row[:7]), 2*row[7]-1] for s,row in points.items()}
         self.targets = {s:np.asarray(p,dtype=float) for s,p in points.items() if s>self.tick}
 
     def window(self,state,sensors,targets,committed):
@@ -194,7 +201,7 @@ class LiberoAdapter:
                 obs["pose_projector"] = OSCProjection(projection_state,self.scale,targets,prefix,self.action_stats)
                 rows = self.policy.infer(obs)["actions"]
             else:
-                anchors = {i:self.ik.solve(sensors["qpos"],pose) for i,pose in targets.items()}
+                anchors = targets if self.joint_anchors else {i:self.ik.solve(sensors["qpos"],pose) for i,pose in targets.items()}
                 rows = sample_window(self.policy,obs,h,dim,anchors,committed,condition_first=bool(targets))
         rows = np.asarray(rows,dtype=float)
         if rows.shape != (h,dim) or not np.isfinite(rows).all():
@@ -216,7 +223,9 @@ class LiberoAdapter:
                 pose = np.r_[current[:3]+delta[:3], rotation.as_rotvec(), np.clip(row[6], -1, 1)]
             # Sampling already enforced the anchor in native coordinates. Preserve
             # its original world-frame representation across IK/FK and rotvec roundoff.
-            if i in targets:
+            if i in targets and self.joint_anchors:
+                np.testing.assert_allclose(row, targets[i], atol=1e-6, rtol=0)
+            elif i in targets:
                 diff = error(targets[i], pose)
                 if np.linalg.norm(diff[:3]) > 0.00101 or np.linalg.norm(diff[3:]) > 0.0101:
                     raise ValueError("Native action sequence misses its world-frame anchor")
@@ -232,9 +241,12 @@ class LiberoAdapter:
             buffer = io.BytesIO()
             Image.fromarray(sensors[key]).save(buffer, format="JPEG")
             images.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
-        vector = {"type":"array","items":{"type":"number"},"minItems":7,"maxItems":7}
-        waypoint = {"type":"object","properties":{"step":{"type":"integer"},"pose":vector},
-                    "required":["step","pose"],"additionalProperties":False}
+        joint = self.joint_anchors
+        size = 8 if joint else 7
+        field = "joints" if joint else "pose"
+        vector = {"type":"array","items":{"type":"number"},"minItems":size,"maxItems":size}
+        waypoint = {"type":"object","properties":{"step":{"type":"integer"},field:vector},
+                    "required":["step",field],"additionalProperties":False}
         stages = self.config.get("stage_instructions", False)
         if stages:
             waypoint["properties"]["instruction"] = {"type":"string"}
@@ -248,6 +260,14 @@ class LiberoAdapter:
                   "absolute TCP waypoints from here to completion. Pose is [x,y,z,rx,ry,rz,gripper]; "
                   "gripper -1 open, +1 close. Use increasing future GLOBAL step indices. "
                   "First anchor within 8 steps; cover the remaining task. Return only the schema JSON.")
+        if joint:
+            prompt = (f"Plan the Franka Panda task: {sensors['prompt']}. Third-person and wrist views attached. "
+                      f"At global step {step} current absolute q1..q7 (rad) and closure are "
+                      f"{sensors['joint_state'].tolist()}. Joint limits (lower, upper) are "
+                      f"{self.ik.bounds.T.tolist()}. Current world TCP XYZ, rotvec and fingers: {state.tolist()}. "
+                      "Return several reachable absolute joint targets from here to completion, "
+                      "in increasing future GLOBAL steps. Each joints vector is [q1,q2,q3,q4,q5,q6,q7,closure], "
+                      "radians, closure 0 open and 1 closed. First anchor within 8 steps. Return only schema JSON.")
         if stages:
             prompt += (" For every waypoint include a short natural-language manipulation instruction for "
                        "the phase leading up to it. Preserve object identities and spatial qualifiers. "
@@ -273,10 +293,12 @@ class LiberoAdapter:
         points = {}
         previous = step
         for item in plan["waypoints"]:
-            i, row = item["step"], np.asarray(item["pose"],dtype=float)
-            if (type(i) is not int or i <= previous or row.shape != (7,) or
-                    not np.isfinite(row).all() or abs(row[6]) > 1):
+            i, row = item["step"], np.asarray(item[field],dtype=float)
+            if (type(i) is not int or i <= previous or row.shape != (size,) or
+                    not np.isfinite(row).all() or (not joint and abs(row[6]) > 1)):
                 raise ValueError("Invalid Astra waypoint")
+            if joint and (np.any(row[:7] < self.ik.bounds[0]) or np.any(row[:7] > self.ik.bounds[1]) or not 0 <= row[7] <= 1):
+                raise ValueError("Astra joint target outside Franka limits")
             points[i] = row
             previous = i
         if not points:
