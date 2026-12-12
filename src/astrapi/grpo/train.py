@@ -177,7 +177,7 @@ def main(state=None, version=0, start_group=0):
         reconcile(model, Path(os.environ["CLUSTER_DIR"]) / "export" / str(version))
     width = int(os.getenv("ENV_COUNT", "16"))
     assert width in (8, 16, 24, 32)
-    interval = int(os.getenv("SAVE_EVERY", "1"))
+    interval = int(os.getenv("SAVE_EVERY", "50"))
     if interval < 1:
         raise ValueError("SAVE_EVERY must be positive")
     end = int(os.getenv("GROUPS_TO_RUN", "500"))
