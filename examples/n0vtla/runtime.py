@@ -1,4 +1,5 @@
 """Inference-only checkpoint loader and simulation ZMQ transport."""
+import os
 import io
 import json
 from pathlib import Path
@@ -34,6 +35,20 @@ def canonical_inputs(data):
 
 def load_policy(directory, name, stats_dir=None, arms=None):
     directory = Path(directory)
+    if os.getenv("VTLA_DINO_PATH"):
+        from n0vtla.models_pytorch.tactile_encoder import FrozenDINOv2TactileEncoder
+        FrozenDINOv2TactileEncoder.BACKBONE_NAME = os.environ["VTLA_DINO_PATH"]
+    if not (directory / "config.json").exists():
+        # Official simulation checkpoints ship assets and use the runtime registry.
+        from n0vtla.training.config import get_config
+        from n0vtla.policies.policy_config import create_trained_policy
+        cfg = get_config(name)
+        width = getattr(cfg.data, "raw_action_dim", None)
+        if width not in (8, 16):
+            raise ValueError("Canonical EEF checkpoints require their config.json")
+        policy = create_trained_policy(cfg, str(directory))
+        policy._model.eval().requires_grad_(False)
+        return policy, width, tuple(cfg.model.tactile_image_keys)
     info = json.loads((directory / "config.json").read_text())
     if info["config_name"] != name:
         raise ValueError("Checkpoint and task config disagree")
