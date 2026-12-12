@@ -16,7 +16,8 @@ def episode(root, group, step, lane):
     if not dest.exists():
         for attempt in range(120):
             try:
-                rpc.call(os.environ["ROLLOUT_HOST"], 24700 + lane, step=step)
+                if group == 0:
+                    rpc.call(os.environ["ROLLOUT_HOST"], 24700 + lane, step=step)
                 out = rpc.call(
                     os.environ["SIM_HOST"],
                     24800 + lane,
@@ -31,7 +32,7 @@ def episode(root, group, step, lane):
                 if attempt == 119:
                     raise
                 time.sleep(5)
-        if not out["turns"] or not (out["success"] or out["steps"] == out["limit"]):
+        if not (out["success"] or out["steps"] == out["limit"]):
             raise RuntimeError("Incomplete episode")
         out.update(task=task, index=index, seed=seed, lane=lane, step=step, group=group)
         out["reward"] = float(out["success"]) * (1 - 0.2 * out["steps"] / out["limit"])
@@ -39,6 +40,11 @@ def episode(root, group, step, lane):
         temp.write_text(json.dumps(out, allow_nan=False, separators=(",", ":")))
         temp.replace(dest)
     result = json.loads(dest.read_text())
+    if result.get("control") != "async-wall-v1":
+        raise RuntimeError("Mixed execution protocols")
+    applied = {s["request"] for s in result["segments"] if s["guided"]}
+    if applied != {t["request"] for t in result["turns"]}:
+        raise RuntimeError("Trajectory mismatch")
     assert (
         result["task"],
         result["index"],

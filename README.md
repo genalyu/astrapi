@@ -17,6 +17,10 @@ astrapi --planner qwen38 --task 2 --index 0 --seed 7
 
 LIBERO uses external and wrist RGB, task, observed TCP and execution history. The planner returns a nonempty sequence of relative base-frame TCP poses in cm, fixed-axis RPY radians and jaw width change in cm. A positive width delta opens, a negative one closes and zero holds. The executor tries 5 through 50 ticks in increments of 5, executes an accepted window in full, and records measured arrival. If all candidates fail, π supplies five unconditioned actions before replanning. The denoising gain defaults to 0.5.
 
+Each environment uses a dedicated planner replica with one request in flight. The simulator keeps executing π while the planner works. It paces commands against the environment control clock and records wall time, including any overruns. Complete replies enter only at segment boundaries. Deltas are decoded at the request pose. Measured path crossings remove passed anchors. A reply older than 50 ticks after more than three position tolerances of displacement is discarded, as are conflicting delayed grasp or release actions. Pending terminal requests cannot contribute decisions to another episode.
+
+The training trace includes only plans that actually drove actions, through their last executed row. An unguided trajectory still contributes its task outcome to group normalization. Its response loss is zero. Start with an empty run directory when switching execution protocols.
+
 ## Full-parameter GRPO
 
 Use separate training and rollout environments with the grpo extra. Keep the simulator on the π environment. Run one rank per trajectory with a shared private cluster token and TLS certificates. Set CLUSTER_DIR to the directory containing token, server.crt and server.key. The certificates must cover the private addresses TRAIN_HOST, ROLLOUT_HOST and SIM_HOST. Set MODEL to a local Qwen3.8-27B checkpoint on both upper-policy nodes. The workers use authenticated JSON over TLS.

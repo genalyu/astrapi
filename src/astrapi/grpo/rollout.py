@@ -68,7 +68,21 @@ def main():
             version = step
         if packet is None:
             return version
-        return sample(proc, model, packet, seed)
+        import time
+
+        start = time.monotonic()
+        print("generating", rank, seed, time.time(), flush=True)
+        result = sample(proc, model, packet, seed)
+        print(
+            "complete",
+            rank,
+            seed,
+            time.time(),
+            time.monotonic() - start,
+            len(result["ids"]),
+            flush=True,
+        )
+        return result
 
     rpc.serve(os.environ["ROLLOUT_HOST"], 24700 + rank, handle)
 

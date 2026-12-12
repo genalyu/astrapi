@@ -35,7 +35,7 @@ def call(host, port, **body):
         cafile=str(Path(os.environ["CLUSTER_DIR"]) / "server.crt")
     )
     with (
-        socket.create_connection((host, port), timeout=30) as raw,
+        socket.create_connection((host, port), timeout=21600) as raw,
         ctx.wrap_socket(raw, server_hostname=host) as sock,
     ):
         sock.settimeout(21600)

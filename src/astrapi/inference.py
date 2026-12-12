@@ -1,9 +1,9 @@
-"""Synchronous anchor planning with frozen LIBERO pi0.5."""
+"""Asynchronous anchor planning with frozen LIBERO pi0.5."""
 
 import argparse, base64, io, json, os
 import numpy as np
 from PIL import Image
-from .pear_anchors import observation, world_route
+from .pear_anchors import observation
 
 
 def settings():
@@ -59,89 +59,15 @@ def packet_for(adapter, state, sensors, history):
     )
 
 
-def run_episode(adapter, task, index, seed, planner):
-    import torch
-    from .adapters.pose_constraints import anchor_matches
+def run_episode(adapter, task, index, seed, planner, *, lane=None, tag=None):
+    from .async_control import PlanningLane, execute
 
-    cfg = adapter.config
-    state, sensors = adapter.reset(task, index, seed)
-    done = False
-    turns = []
-    history = []
-    guided = hits = accepted = 0
-    while not done and adapter.tick < cfg["max_steps"]:
-        if planner:
-            packet = packet_for(adapter, state, sensors, history)
-            result = planner(packet, len(turns))
-            rows = np.asarray(result["anchors"], dtype=float)
-            if (
-                rows.ndim != 2
-                or rows.shape[1] != 7
-                or len(rows) == 0
-                or not np.isfinite(rows).all()
-            ):
-                raise ValueError("Expected a nonempty finite N x 7 route")
-            goals = world_route(state, sensors["robot_base"], rows)
-            turns.append(dict(packet=packet, **result))
-        else:
-            rows = goals = [None]
-        for delta, goal in zip(rows, goals, strict=True):
-            start = adapter.tick
-            if goal is not None:
-                cpu = torch.get_rng_state()
-                gpu = torch.cuda.get_rng_state(adapter.device)
-            for h in (
-                range(5, min(50, cfg["max_steps"] - start) + 1, 5)
-                if goal is not None
-                else ()
-            ):
-                try:
-                    poses = adapter.window(state, sensors, goal, h)
-                except ValueError as exc:
-                    if str(exc) != "Policy missed constrained endpoint":
-                        raise
-                    continue
-                accepted += 1
-                break
-            else:
-                if goal is not None:
-                    torch.set_rng_state(cpu)
-                    torch.cuda.set_rng_state(gpu, adapter.device)
-                goal = None
-                poses = adapter.window(state, sensors, None, cfg["horizon"])
-                h = cfg["stride"]
-            for pose in poses[:h]:
-                state, sensors, done = adapter.step(pose)
-                if done or adapter.tick >= cfg["max_steps"]:
-                    break
-            count = adapter.tick - start
-            if goal is not None:
-                guided += count
-                hits += int(
-                    count == h and anchor_matches(state, goal, cfg, measured=True)
-                )
-            if planner:
-                history.append(
-                    [
-                        start,
-                        delta.tolist(),
-                        count if goal is not None else 0,
-                        count,
-                        observation(state, sensors["robot_base"]),
-                    ]
-                )
-            if done or adapter.tick >= cfg["max_steps"] or goal is None:
-                break
-    return dict(
-        success=bool(done),
-        steps=adapter.tick,
-        limit=cfg["max_steps"],
-        guided=guided,
-        accepted=accepted,
-        hits=hits,
-        turns=turns,
-        history=history,
-    )
+    worker = lane or PlanningLane()
+    try:
+        return execute(adapter, task, index, seed, planner, worker, packet_for, tag)
+    finally:
+        if lane is None:
+            worker.close()
 
 
 def main():

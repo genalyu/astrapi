@@ -57,13 +57,31 @@ def objective(logp, old, adv):
     return -torch.minimum(ratio * adv, ratio.clamp(0.8, 1.2) * adv).sum()
 
 
-def update(proc, model, opt, turns, adv, n):
+def effective_turn(proc, turn):
+    # Retain the causal prefix (deltas accumulate), never the unused suffix.
+    last = max(turn["executed_rows"])
+    if last + 1 == len(turn["anchors"]):
+        return turn
+    count = 0
+    for n, token in enumerate(proc.tokenizer.convert_ids_to_tokens(turn["ids"]), 1):
+        count += token.count("]")
+        if count > last:
+            return {**turn, **{k: turn[k][:n] for k in ("ids", "support", "old")}}
+    raise ValueError("Missing executed anchor token boundary")
+
+
+def update(proc, model, opt, turns, adv, n, first):
+    turns = [effective_turn(proc, t) for t in turns]
+    # An unguided lane must participate in FSDP, with exactly zero loss.
+    pad = [turns[0] if dist.get_rank() == first else None]
+    dist.broadcast_object_list(pad, src=first)
+
     opt.zero_grad(set_to_none=True)
     total = sum(len(t["ids"]) for t in turns)
     loss_sum = 0.0
     for i in range(n):
         # All ranks must run the same number of collectives. Padding has zero loss.
-        item = turns[i] if i < len(turns) else turns[0]
+        item = turns[i] if i < len(turns) else pad[0]
         logp = response_logps(proc, model, item, "cuda")
         old = torch.tensor(item["old"], device="cuda")
         loss = objective(logp, old, adv) / total if i < len(turns) else logp.sum() * 0
@@ -132,6 +150,9 @@ def main():
                 e["guided"],
                 e["hits"],
                 e["accepted"],
+                len(e["requests"]),
+                sum(q["status"] == "terminal_unused" for q in e["requests"]),
+                e["control_s"],
             ]
         )
         adv = advantages(stats[:, 0])
@@ -148,20 +169,20 @@ def main():
             reward_std=float(stats[:, 0].std(unbiased=False)),
             rollout_s=time.time() - start,
             version=version,
+            control=e["control"],
+            decisions=float((stats[:, 3] > 0).sum()),
+            requests=float(stats[:, 7].sum()),
+            terminal_unused=float(stats[:, 8].sum()),
+            control_seconds=float(stats[:, 9].mean()),
         )
         if rank == 0:
             print("group", metrics, flush=True)
             run.log(metrics)
-        if group == 0 and not adv.abs().max().item():
-            # Exercise gradients on a real response without updating on a zero-reward group.
-            t = e["turns"][0]
-            lp = response_logps(proc, model, t, "cuda")
-            (lp.sum() * 0.0).backward()
-            opt.zero_grad(set_to_none=True)
-            print("zero advantage backward check", rank, lp.numel(), flush=True)
-        if adv.abs().max().item() > 0:
+        eligible = (stats[:, 3] > 0) & (adv != 0)
+        if eligible.any().item():
+            first = int(eligible.nonzero()[0].item())
             loss, norm = update(
-                proc, model, opt, e["turns"], adv[rank], int(stats[:, 3].max())
+                proc, model, opt, e["turns"], adv[rank], int(stats[:, 3].max()), first
             )
             version += 1
             if rank == 0:

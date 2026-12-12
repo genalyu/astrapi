@@ -1,0 +1,330 @@
+"""One real-time control loop and one planning lane per environment."""
+
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+import json, time
+import numpy as np
+import torch
+from .adapters.pose_constraints import anchor_matches
+from .pear_anchors import observation, world_route
+
+CONTROL = "async-wall-v1"
+
+
+class PlanningLane:
+    """A terminal request may finish later. Its Future is never handed to a new episode."""
+
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix="planner")
+        self.last = None
+
+    def idle(self):
+        return self.last is None or self.last.done()
+
+    def submit(self, plan, packet, number):
+        if not self.idle():
+            raise RuntimeError("Overlapping requests")
+
+        def invoke():
+            started = time.monotonic()
+            result = plan(packet, number)
+            return result, started, time.monotonic()
+
+        self.last = self.pool.submit(invoke)
+        return self.last
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def matched_prefix(goals, states, reached):
+    """Match in time order, including crossings between adjacent sensor readings."""
+    from scipy.spatial.transform import Rotation
+
+    points = np.array([s[:3] for s in states])
+    index = 0
+    for tick, current in enumerate(states):
+        previous = states[max(0, tick - 1)]
+        delta = current[:3] - previous[:3]
+        length2 = delta @ delta
+        earliest = 0.0
+        for j in range(index, len(goals)):
+            goal = goals[j]
+            fraction = (
+                np.clip((goal[:3] - previous[:3]) @ delta / length2, earliest, 1.0)
+                if length2
+                else 1.0
+            )
+            if reached(current, goal):
+                fraction = 1.0
+            elif length2 and 0 < fraction < 1:
+                observed = previous + fraction * (current - previous)
+                start = Rotation.from_rotvec(previous[3:6])
+                relative = Rotation.from_rotvec(current[3:6]) * start.inv()
+                observed[3:6] = (
+                    Rotation.from_rotvec(fraction * relative.as_rotvec()) * start
+                ).as_rotvec()
+                if not reached(observed, goal):
+                    continue
+            else:
+                continue
+            if j > index:
+                incoming = goal[:3] - goals[j - 1][:3]
+                distance = np.linalg.norm(incoming)
+                if distance < 1e-6 or tick == 0:
+                    continue
+                direction = incoming / distance
+                # Require actual approach along the planned leg, over more than one noisy tick.
+                offset = (points[: tick + 1] - goal[:3]) @ direction
+                if (
+                    offset.min() > -0.5 * distance
+                    or offset[-1] - offset[max(0, tick - 5)] <= 0
+                ):
+                    continue
+                # A return leg overlapping an earlier site needs evidence of the excursion.
+                earlier = [states[0][:3]] + [g[:3] for g in goals[: j - 1]]
+                if any(
+                    np.linalg.norm(pt - goal[:3]) < 0.5 * distance for pt in earlier
+                ):
+                    pending = np.asarray([g[:3] for g in goals[index:j]])
+                    excursion = max(distance, -np.min((pending - goal[:3]) @ direction))
+                    if offset.min() > -0.9 * excursion:
+                        continue
+            earliest = fraction
+            index = j + 1
+    return index
+
+
+def expired_close_plan(goals, states, tolerance):
+    """Detect a delayed approach-and-close plan after a measured close and departure."""
+    if len(goals) < 2 or goals[-1][6] <= 0 or any(g[6] >= 0 for g in goals[:-1]):
+        return False
+    samples = np.asarray(states)
+    gap = np.abs(samples[:, 6] - samples[:, 7])
+    if len(gap) < 2:
+        return False
+    crossings = np.flatnonzero((gap[:-1] > 0.04) & (gap[1:] <= 0.04)) + 1
+    distance = np.linalg.norm(samples[:, :3] - goals[-1][:3], axis=1)
+    for tick in crossings:
+        window = slice(max(0, tick - 5), tick + 1)
+        if (
+            gap[window][0] > 0.04
+            and gap[tick:].max() < 0.06
+            and distance[window].min() <= tolerance
+            and distance[-1] - distance[tick] >= 3 * tolerance
+        ):
+            return True
+    return False
+
+
+def segment(adapter, state, sensors, target, remaining):
+    cfg = adapter.config
+    if target is not None:
+        cpu = torch.get_rng_state()
+        gpu = torch.cuda.get_rng_state(adapter.device)
+        for h in range(5, min(50, remaining) + 1, 5):
+            try:
+                return adapter.window(state, sensors, target, h), True
+            except ValueError as exc:
+                if str(exc) != "Policy missed constrained endpoint":
+                    raise
+        torch.set_rng_state(cpu)
+        torch.cuda.set_rng_state(gpu, adapter.device)
+    return adapter.window(state, sensors, None, cfg["horizon"])[: cfg["stride"]], False
+
+
+def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
+    state, sensors = adapter.reset(task, index, seed)
+    cfg = adapter.config
+    hz = float(adapter.env.env.control_freq)
+    if not np.isfinite(hz) or hz <= 0:
+        raise ValueError("Invalid control frequency")
+    period = 1 / hz
+    limit = cfg["max_steps"]
+    states = [state.copy()]
+    turns = []
+    history = []
+    requests = []
+    segments = []
+    active = deque()
+    pending = None
+    guided = hits = accepted = 0
+    done = False
+    began = time.monotonic()
+    ticks = [began]
+    deadline = began + period
+
+    def emit(event, **fields):
+        if tag:
+            print(json.dumps(dict(tag=tag, event=event, **fields)), flush=True)
+
+    def reached(s, g):
+        return anchor_matches(s, g, cfg, measured=True)
+
+    emit("start", hz=hz, control=CONTROL)
+    while not done and adapter.tick < limit:
+        start = adapter.tick
+        if pending is not None and pending[0].done():
+            future, source, snapshot, base, packet, info = pending
+            result, issued, finished = future.result()
+            pending = None
+            rows = np.asarray(result["anchors"], dtype=float)
+            if (
+                rows.ndim != 2
+                or rows.shape[1] != 7
+                or len(rows) == 0
+                or not np.isfinite(rows).all()
+            ):
+                raise ValueError("Invalid complete route")
+            goals = world_route(snapshot, base, rows)
+            elapsed = states[source:]
+            skipped = matched_prefix(goals, elapsed, reached)
+            remaining = goals[skipped:]
+            reason = "candidate"
+            if not remaining:
+                reason = "passed"
+            elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
+                reason = "expired_close"
+            elif (
+                adapter.carrying and source < adapter.grasp_tick and remaining[0][6] < 0
+            ):
+                reason = "stale_open"
+            elif (
+                start - source > 50
+                and np.linalg.norm(state[:3] - snapshot[:3])
+                > 3 * cfg["position_tolerance_m"]
+            ):
+                reason = "stale_motion"
+            elif limit - start < 5:
+                reason = "no_window"
+            info.update(
+                reply_tick=int(np.searchsorted(ticks, finished, side="right") - 1),
+                boundary=start,
+                skipped=skipped,
+                rows=len(rows),
+                status=reason,
+                issued_s=issued - began,
+                reply_s=finished - began,
+                latency_s=finished - issued,
+            )
+            emit("reply", **info)
+            if reason == "candidate":
+                active.clear()
+                decision = dict(
+                    packet=packet,
+                    **result,
+                    request=info["request"],
+                    source=source,
+                    boundary=start,
+                    executed_rows=[],
+                )
+                active.extend(
+                    (decision, info, j, goals[j]) for j in range(skipped, len(goals))
+                )
+        if planner and pending is None and lane.idle() and limit - start >= 5:
+            source = start
+            snapshot = state.copy()
+            base = tuple(x.copy() for x in sensors["robot_base"])
+            packet = packet_for(adapter, snapshot, sensors, history)
+            info = dict(
+                request=len(requests),
+                source=source,
+                status="pending",
+                source_tcp=observation(snapshot, base),
+            )
+            requests.append(info)
+            pending = (
+                lane.submit(planner, packet, info["request"]),
+                source,
+                snapshot,
+                base,
+                packet,
+                info,
+            )
+            emit(
+                "request",
+                request=info["request"],
+                source=source,
+                t=time.monotonic() - began,
+            )
+        while active and reached(state, active[0][3]):
+            active.popleft()
+        target = None
+        if active:
+            decision, record, j, target = active.popleft()
+            if (
+                adapter.carrying
+                and decision["source"] < adapter.grasp_tick
+                and target[6] < 0
+            ):
+                active.clear()
+                target = None
+        poses, used = segment(adapter, state, sensors, target, limit - start)
+        if target is not None and not used:
+            if not decision["executed_rows"]:
+                record["status"] = "rejected"
+            active.clear()
+        for pose in poses:
+            # Never fast-forward to make up for a slow policy or simulator step.
+            wait = deadline - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            deadline = time.monotonic() + period
+            state, sensors, done = adapter.step(pose)
+            ticks.append(time.monotonic())
+            states.append(state.copy())
+            adapter.update_grasp(state)
+            if done or adapter.tick >= limit:
+                break
+        count = adapter.tick - start
+        seg = dict(start=start, end=adapter.tick, t=ticks[-1] - began, guided=used)
+        if used:
+            if not decision["executed_rows"]:
+                turns.append(decision)
+            decision["executed_rows"].append(j)
+            record["status"] = "applied"
+            seg.update(request=decision["request"], row=j, world=target.tolist())
+            guided += count
+            accepted += 1
+            hits += int(count == len(poses) and reached(state, target))
+        history.append(
+            [
+                start,
+                decision["anchors"][j] if target is not None else None,
+                count if used else 0,
+                count,
+                observation(state, sensors["robot_base"]),
+            ]
+        )
+        segments.append(seg)
+        emit("segment", **seg)
+    if pending is not None:
+        pending[-1]["status"] = "terminal_unused"
+    for item in requests:
+        if item["status"] == "candidate":
+            item["status"] = "not_executed"
+    duration = ticks[-1] - began
+    emit(
+        "end",
+        steps=adapter.tick,
+        success=bool(done),
+        seconds=duration,
+        trained_turns=len(turns),
+        terminal_unused=pending is not None,
+    )
+    return dict(
+        control=CONTROL,
+        success=bool(done),
+        steps=adapter.tick,
+        limit=limit,
+        guided=guided,
+        accepted=accepted,
+        hits=hits,
+        turns=turns,
+        history=history,
+        requests=requests,
+        segments=segments,
+        control_hz=hz,
+        control_s=duration,
+        tick_times=[t - began for t in ticks],
+    )
