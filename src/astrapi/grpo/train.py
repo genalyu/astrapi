@@ -192,6 +192,11 @@ def main(state=None, version=0, start_group=0):
     if os.getenv("BOOTSTRAP_PID"):
         while Path("/proc/" + os.environ["BOOTSTRAP_PID"]).exists():
             time.sleep(2)
+    minimum = int(os.getenv("MIN_DECISIONS", "32"))
+    assert minimum >= 1
+    window = []
+    collected = 0
+    window_start = time.time()
     for base in range(start_group, end, width // 8):
         start = time.time()
         groups = range(base, min(end, base + width // 8))
@@ -264,8 +269,29 @@ def main(state=None, version=0, start_group=0):
                 print("group", metrics, flush=True)
                 run.log(metrics)
             batches.append((episodes, adv))
-        jobs = schedule(proc, batches)
-        if jobs:
+        # All samples in the window use the identical policy version.
+        for episodes, adv in batches:
+            assert all(e["step"] == version for e in episodes)
+            collected += sum(
+                len(e["turns"])
+                for e, a in zip(episodes, adv.tolist(), strict=True)
+                if a
+            )
+            window.append((episodes, adv))
+        if not rank:
+            print("accumulated", version, collected, len(window), flush=True)
+            run.log(
+                dict(
+                    accumulated_decisions=collected,
+                    window_groups=len(window),
+                    minimum_decisions=minimum,
+                )
+            )
+        if collected >= minimum:
+            jobs = schedule(proc, window)
+            assert len(jobs) == collected
+            window = []
+            collected = 0
             t = time.monotonic()
             loss, norm = update(proc, model, opt, jobs)
             elapsed = time.monotonic() - t
@@ -315,7 +341,7 @@ def main(state=None, version=0, start_group=0):
                 timing = dict(
                     export_s=exported,
                     sync_s=time.monotonic() - t - exported,
-                    cycle_s=time.time() - start,
+                    cycle_s=time.time() - window_start,
                     effective=len(jobs),
                     train_s=elapsed,
                 )
@@ -326,6 +352,7 @@ def main(state=None, version=0, start_group=0):
                     saves.append(snapshots.submit(release_snapshot, path, saves[-1]))
                 while saves and (saves[0].done() or len(saves) > 4):
                     saves.pop(0).result()
+            window_start = time.time()
         if rank == 0:
             for log, metrics in logs:
                 (log / "metrics.json").write_text(json.dumps(metrics))
@@ -335,6 +362,8 @@ def main(state=None, version=0, start_group=0):
             while pending and (len(pending) > 4 or pending[0].done()):
                 pending.pop(0).result()
         dist.barrier()
+    if not rank and collected:
+        print("unapplied final decisions", collected, flush=True)
     if rank == 0 and latest is not None:
         persist(latest, cos)
         release_snapshot(latest)

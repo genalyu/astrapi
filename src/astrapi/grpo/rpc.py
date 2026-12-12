@@ -20,17 +20,21 @@ def send(sock, body):
 
 def read(sock):
     with sock.makefile("rb") as f:
-        n = int.from_bytes(f.read(8), "big")
-        if not 0 < n <= LIMIT:
-            raise ValueError("Invalid RPC size")
-        return json.loads(f.read(n))
+        return read_frame(f)
+
+
+def read_frame(f):
+    n = int.from_bytes(f.read(8), "big")
+    if not 0 < n <= LIMIT:
+        raise ValueError("Invalid RPC size")
+    return json.loads(f.read(n))
 
 
 def key():
     return (Path(os.environ["CLUSTER_DIR"]) / "token").read_text().strip()
 
 
-def call(host, port, **body):
+def call(host, port, *, on_row=None, **body):
     ctx = ssl.create_default_context(
         cafile=str(Path(os.environ["CLUSTER_DIR"]) / "server.crt")
     )
@@ -40,7 +44,17 @@ def call(host, port, **body):
     ):
         sock.settimeout(21600)
         send(sock, [key(), body])
-        reply = read(sock)
+        # Keep one buffered reader for the whole stream, including coalesced frames.
+        with sock.makefile("rb") as f:
+            while True:
+                reply = read_frame(f)
+                if "row" not in reply:
+                    break
+                if on_row is None:
+                    raise ValueError("Unexpected row")
+                if on_row(reply["row"]) is False:
+                    return None
+                sock.sendall(b"+")
     if "error" in reply:
         raise RuntimeError(reply["error"])
     return reply["ok"]
@@ -61,7 +75,17 @@ def serve(host, port, handle, workers=1):
                 if not hmac.compare_digest(secret, key()):
                     return
                 try:
+                    if body.pop("_stream", False):
+
+                        def publish(row):
+                            send(sock, dict(row=row))
+                            if sock.recv(1) != b"+":
+                                raise ConnectionAbortedError("stream closed")
+
+                        body["publish"] = publish
                     send(sock, dict(ok=handle(**body)))
+                except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+                    return
                 except Exception as exc:
                     traceback.print_exc()
                     send(sock, dict(error=str(exc)[:500]))

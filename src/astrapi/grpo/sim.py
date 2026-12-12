@@ -13,15 +13,18 @@ def main():
     adapter = LiberoAdapter(settings())
 
     def handle(step, task, index, seed, group):
-        def plan(packet, turn):
+        def plan(packet, turn, on_row):
             return rpc.call(
                 os.environ["ROLLOUT_HOST"],
                 24700 + lane % int(os.getenv("ROLLOUT_REPLICAS", "4")),
                 step=step,
                 packet=packet,
+                _stream=True,
+                on_row=on_row,
                 seed=(group * 8 + lane % 8) * 1000 + turn,
             )
 
+        plan.streaming = True
         return run_episode(
             adapter, task, index, seed, plan, lane=worker, tag=f"{group}:{lane}:v{step}"
         )

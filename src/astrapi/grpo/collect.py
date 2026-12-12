@@ -52,7 +52,7 @@ def episode(root, group, step, lane, slot=0):
         temp.write_text(json.dumps(out, allow_nan=False, separators=(",", ":")))
         temp.replace(dest)
     result = json.loads(dest.read_text())
-    if result.get("slot", 0) != slot or result.get("control") != "async-wall-v1":
+    if result.get("slot", 0) != slot or result.get("control") != "stream-wall-v2":
         raise RuntimeError("Mixed execution protocols")
     applied = {s["request"] for s in result["segments"] if s["guided"]}
     if applied != {t["request"] for t in result["turns"]}:

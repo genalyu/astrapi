@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
-import json, time
+import json, time, queue, threading
 import numpy as np
 import torch
 from .adapters.pose_constraints import anchor_matches
@@ -25,12 +25,27 @@ class PlanningLane:
         if not self.idle():
             raise RuntimeError("Overlapping requests")
 
+        rows = queue.SimpleQueue()
+        stop = threading.Event()
+
+        def receive(row):
+            if stop.is_set():
+                return False
+            rows.put((time.monotonic(), row))
+            return True
+
         def invoke():
             started = time.monotonic()
-            result = plan(packet, number)
+            result = (
+                plan(packet, number, receive)
+                if getattr(plan, "streaming", False)
+                else plan(packet, number)
+            )
             return result, started, time.monotonic()
 
         self.last = self.pool.submit(invoke)
+        self.last.rows = rows
+        self.last.stop = stop
         return self.last
 
     def close(self):
@@ -168,6 +183,9 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
     segments = []
     active = deque()
     pending = None
+    stream_decision = None
+    issued = None
+    streaming = getattr(planner, "streaming", False)
     guided = hits = accepted = 0
     done = False
     began = time.monotonic()
@@ -181,10 +199,92 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
     def reached(s, g):
         return anchor_matches(s, g, cfg, measured=True)
 
-    emit("start", hz=hz, control=CONTROL)
+    protocol = "stream-wall-v2" if streaming else CONTROL
+    emit("start", hz=hz, control=protocol)
     while not done and adapter.tick < limit:
         start = adapter.tick
-        if pending is not None and pending[0].done():
+        if streaming and pending is not None:
+            future, source, snapshot, base, packet, info = pending
+            # Snapshot completion before draining so the final row cannot race closure.
+            complete = future.done()
+            while not future.rows.empty():
+                arrived, chunk = future.rows.get_nowait()
+                row = np.asarray(chunk["anchor"], dtype=float)
+                if row.shape != (7,) or not np.isfinite(row).all():
+                    raise ValueError("Bad anchor")
+                if not chunk["ids"] or not len(chunk["ids"]) == len(
+                    chunk["old"]
+                ) == len(chunk["support"]):
+                    raise ValueError("Token mismatch")
+                stream_decision["anchors"].append(chunk["anchor"])
+                for key in ("ids", "support", "old"):
+                    stream_decision[key].extend(chunk[key])
+                goals = world_route(
+                    snapshot, base, np.asarray(stream_decision["anchors"], dtype=float)
+                )
+                j = len(goals) - 1
+                elapsed = states[source:]
+                skipped = matched_prefix(goals, elapsed, reached)
+                while active and active[0][2] < skipped:
+                    active.popleft()
+                reason = "candidate"
+                if skipped > j:
+                    reason = "passed"
+                elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
+                    reason = "expired_close"
+                elif (
+                    adapter.carrying and source < adapter.grasp_tick and goals[j][6] < 0
+                ):
+                    reason = "stale_open"
+                elif (
+                    start - source > 50
+                    and np.linalg.norm(state[:3] - snapshot[:3])
+                    > 3 * cfg["position_tolerance_m"]
+                    and not stream_decision["executed_rows"]
+                ):
+                    reason = "stale_motion"
+                elif limit - start < 5:
+                    reason = "no_window"
+                if j == 0:
+                    info.update(
+                        reply_tick=int(
+                            np.searchsorted(ticks, arrived, side="right") - 1
+                        ),
+                        boundary=start,
+                        issued_s=issued - began,
+                        reply_s=arrived - began,
+                        latency_s=arrived - issued,
+                        status=reason,
+                    )
+                    stream_decision["boundary"] = start
+                info["rows"] = j + 1
+                emit(
+                    "anchor",
+                    request=info["request"],
+                    row=j,
+                    source=source,
+                    boundary=start,
+                    arrival_s=arrived - began,
+                    complete=complete,
+                    status=reason,
+                )
+                if reason == "candidate":
+                    active.append((stream_decision, info, j, goals[j]))
+                    if not stream_decision["executed_rows"]:
+                        info["status"] = "candidate"
+            if complete:
+                count, _, finished = future.result()
+                if count != len(stream_decision["anchors"]):
+                    raise ValueError("Missing streamed rows")
+                info["complete_s"] = finished - began
+                emit(
+                    "stream_end",
+                    request=info["request"],
+                    rows=count,
+                    t=finished - began,
+                )
+                pending = None
+        elif pending is not None and pending[0].done():
             future, source, snapshot, base, packet, info = pending
             result, issued, finished = future.result()
             pending = None
@@ -241,7 +341,13 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 active.extend(
                     (decision, info, j, goals[j]) for j in range(skipped, len(goals))
                 )
-        if planner and pending is None and lane.idle() and limit - start >= 5:
+        if (
+            planner
+            and pending is None
+            and lane.idle()
+            and limit - start >= 5
+            and (not streaming or not active)
+        ):
             source = start
             snapshot = state.copy()
             base = tuple(x.copy() for x in sensors["robot_base"])
@@ -253,6 +359,18 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 source_tcp=observation(snapshot, base),
             )
             requests.append(info)
+            if streaming:
+                stream_decision = dict(
+                    packet=packet,
+                    request=info["request"],
+                    source=source,
+                    executed_rows=[],
+                    anchors=[],
+                    ids=[],
+                    support=[],
+                    old=[],
+                )
+                issued = time.monotonic()
             pending = (
                 lane.submit(planner, packet, info["request"]),
                 source,
@@ -333,7 +451,12 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
         segments.append(seg)
         emit("segment", **seg)
     if pending is not None:
-        pending[-1]["status"] = "terminal_unused"
+        if streaming:
+            pending[0].stop.set()
+        if pending[-1]["status"] != "applied":
+            pending[-1]["status"] = "terminal_unused"
+        else:
+            pending[-1]["unused_tail"] = True
     for item in requests:
         if item["status"] == "candidate":
             item["status"] = "not_executed"
@@ -347,7 +470,7 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
         terminal_unused=pending is not None,
     )
     return dict(
-        control=CONTROL,
+        control=protocol,
         success=bool(done),
         steps=adapter.tick,
         limit=limit,

@@ -46,13 +46,30 @@ class Decoder:
         self.tokens = dict(zip(self.rule.ids.tolist(), self.rule.text))
         threading.Thread(target=self.loop, daemon=True).start()
 
-    def submit(self, step, packet=None, seed=None):
+    def submit(self, step, packet=None, seed=None, publish=None):
         f = Future()
+        events = queue.Queue() if publish else None
+        if publish:
+            f.add_done_callback(lambda _: events.put(None))
         self.q.put(
             SimpleNamespace(
-                f=f, step=step, packet=packet, seed=seed, start=time.monotonic()
+                f=f,
+                events=events,
+                offset=0,
+                cursor=0,
+                step=step,
+                packet=packet,
+                seed=seed,
+                start=time.monotonic(),
             )
         )
+        if publish:
+            try:
+                while (row := events.get()) is not None:
+                    publish(row)
+            except OSError:
+                f.cancel()
+                raise
         return f.result()
 
     def draw(self, r, scores):
@@ -80,6 +97,25 @@ class Decoder:
         r.support.append(support)
         r.old.append(logp[j].item())
         r.text += self.tokens[token]
+        if r.events is not None and "]" in self.tokens[token]:
+            # A tokenizer piece may close the row and open the next one.
+            end = r.text.find("]", r.cursor)
+            if end >= 0:
+                start = r.text.find("[", r.cursor, end)
+                if start >= 0:
+                    row = json.loads(r.text[start : end + 1])
+                    if len(row) != 7:
+                        raise ValueError("invalid row")
+                    r.events.put(
+                        dict(
+                            anchor=row,
+                            ids=r.ids[r.offset :],
+                            support=r.support[r.offset :],
+                            old=r.old[r.offset :],
+                        )
+                    )
+                    r.offset = len(r.ids)
+                    r.cursor = end + 1
         if r.text.endswith("}"):
             rows = json.loads(PREFIX + r.text)["anchors"]
             print(
@@ -90,7 +126,12 @@ class Decoder:
                 r.paired,
                 flush=True,
             )
-            r.f.set_result(dict(anchors=rows, ids=r.ids, support=r.support, old=r.old))
+            if not r.f.cancelled():
+                r.f.set_result(
+                    len(rows)
+                    if r.events is not None
+                    else dict(anchors=rows, ids=r.ids, support=r.support, old=r.old)
+                )
         elif len(r.ids) >= 1536:
             raise ValueError("Incomplete JSON")
 
@@ -157,7 +198,8 @@ class Decoder:
                 for i, x in enumerate(active):
                     x.length += 1
                     x.paired += len(active) > 1
-                    self.draw(x, logits[i])
+                    if not x.f.cancelled():
+                        self.draw(x, logits[i])
                 live = [i for i, x in enumerate(active) if not x.f.done()]
                 if not live:
                     cache = None
