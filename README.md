@@ -1,80 +1,32 @@
 # AstraPi
 
-AstraPi runs a chunked flow policy against a task adapter. It can sample plain π actions, condition a new chunk on already committed commands, or also condition on sparse future actions derived from Astra waypoints. The `astrapi` executable owns the episode clock and dispatch queue. The adapter owns observations, action units, the controller, success detection, and any pose-to-action conversion.
+Hierarchical inference with Astra, Qwen Max or Qwen3.8-27B and separately trained π0.5 or N0-VTLA policies. The only training path updates the complete Qwen3.8-27B policy by GRPO against frozen π0.5 in LIBERO-Goal.
 
-## Install
+## Inference
 
-Use a dedicated Python 3.11 environment and a compatible NVIDIA driver. Clone this repository on the inference server. For the supplied LIBERO experiment:
+Use a dedicated Python environment for each lower policy. Install the π environment with `pip install -e '.[pi,libero]'`, then run `astrapi-patch-transformers` inside that environment. Set `LIBERO_ROOT` to the LIBERO checkout and `ASTRAPI_CHECKPOINT` to a π0.5 LIBERO directory with model.safetensors, tokenizer.model and norm_stats.json.
 
-```sh
-git clone https://github.com/genalyu/astrapi.git
-cd astrapi
-python3.11 -m venv .venv
-. .venv/bin/activate
-pip install '.[pi,libero]'
-astrapi-patch-transformers
-git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git ../LIBERO
-git -C ../LIBERO checkout 8f1084e3132a39270c3a13ebe37270a43ece2a01
-export LIBERO_ROOT="$(cd ../LIBERO && pwd)"
-export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl JAX_PLATFORMS=cpu
+```bash
+astrapi --planner qwen38 --task 2 --index 0 --seed 7
 ```
 
-The patch command installs five bundled inference files into Transformers 4.53.2 in that environment. PyTorch runs on CUDA. JAX supplies the model's support utilities. The LIBERO checkout supplies its Python environment code, assets and trusted benchmark initial states. The repository contains neither weights nor benchmark data.
+- `astra` uses an authenticated Codex Astra worker, optionally via ASTRA_SOCKET.
+- `max` uses the DashScope API with DASHSCOPE_API_KEY.
+- `qwen38` uses a local OpenAI-compatible QWEN38_ENDPOINT with JSON schema support, QWEN38_MODEL and optional QWEN38_API_KEY.
+- `pi` runs the frozen policy alone. See [VTLA serving](examples/n0vtla/README.md) for the tactile policy.
 
-## LIBERO
+LIBERO uses external and wrist RGB, task, observed TCP and execution history. The planner returns a nonempty sequence of relative base-frame TCP poses in cm, fixed-axis RPY radians and jaw width change in cm. A positive width delta opens, a negative one closes and zero holds. The executor tries 5 through 50 ticks in increments of 5, executes an accepted window in full, and records measured arrival. If all candidates fail, π supplies five unconditioned actions before replanning. The denoising gain defaults to 0.5.
 
-The adapter uses the 10-step π0.5 LIBERO checkpoint with two RGB views, 8 observed coordinates and 7 OSC commands. The tested PyTorch conversion is `sunshk/pi05_libero_pytorch` at Hugging Face revision `7f62302dc2543281ff4626cf12bb484111b7ed7d`. Prepare its files:
+## Full-parameter GRPO
 
-```sh
-export ASTRAPI_CHECKPOINT="$PWD/../pi05_libero_weights"
-mkdir -p "$ASTRAPI_CHECKPOINT"
-base=https://huggingface.co/sunshk/pi05_libero_pytorch/resolve/7f62302dc2543281ff4626cf12bb484111b7ed7d
-for file in model.safetensors tokenizer.model; do
-  curl -fL --retry 3 "$base/$file" -o "$ASTRAPI_CHECKPOINT/$file"
-done
-curl -fL "$base/assets/physical-intelligence/libero/norm_stats.json" -o "$ASTRAPI_CHECKPOINT/norm_stats.json"
-(cd "$ASTRAPI_CHECKPOINT" && echo '407770ab14fd23bc79c4ae3dde42bf67da3847ed51a54a73fe6fc28da5a14b74  model.safetensors' | sha256sum -c -)
-mkdir -p results
-astrapi /path/to/task.json --mode pi --output results/pi.jsonl
-astrapi /path/to/task.json --mode rtc --output results/rtc.jsonl
-astrapi /path/to/task.json --mode astra_rtc --output results/astra.jsonl
-```
+Use separate training and rollout environments with the grpo extra. Keep the simulator on the π environment. Run one rank per trajectory with a shared private cluster token and TLS certificates. Set CLUSTER_DIR to the directory containing token, server.crt and server.key. The certificates must cover the private addresses TRAIN_HOST, ROLLOUT_HOST and SIM_HOST. Set MODEL to a local Qwen3.8-27B checkpoint on both upper-policy nodes. The workers use authenticated JSON over TLS.
 
-`astra_rtc` additionally requires an authenticated Codex CLI with access to the configured Astra model. Each planning request sends the task, TCP state and two current images to that backend. The other modes run locally after installation. The JSON config selects suite, tasks, initial-state count, seed, horizon, stride, committed delay and step limit. Match the horizon and transforms to the checkpoint.
+1. On the rollout host, start eight `astrapi-rollout` processes with RANK 0–7 and one visible GPU each.
+2. On the simulator host, start eight `astrapi-sim` processes with RANK 0–7 and GPU index rank modulo four.
+3. On the training host, start `astrapi-weights` and set RUN_DIR to SSD storage, COS_ROOT to a mounted project archive, WANDB_RUN_ID to a fresh run ID, and WANDB_API_KEY via the environment. Launch `torchrun --standalone --nproc-per-node=8 -m astrapi.grpo.train`. Set GROUPS_TO_RUN for the sampling budget.
 
-The LIBERO π window and RTC queue use the same seven fields as an Astra waypoint: world TCP XYZ in metres, world rotation vector in radians, and gripper command (−1 open, +1 close). Each row describes the target after its action. The adapter converts native joint targets by forward kinematics or integrates native OSC increments from the observed pose. At constrained indices it preserves the original Astra values exactly. RTC retains both the committed world targets and their corresponding native rows for the next sampling call. The execution controller receives world targets. The separate Astra direct-action baseline continues to send native OSC commands.
+Each group shares an initial state and π seed. Sampling uses independent seeds, temperature 0.8, top-p 0.95 and disabled thinking. Only sampled response tokens enter the clipped objective. Replay uses the recorded nucleus support. Rewards are success × (1 − 0.2 × ticks / 300). Normalize within each group using a population standard deviation floored at 0.05. Constant groups make no optimizer update.
 
-RTC commits a prefix before the next sample. In LIBERO the Astra waypoint time is a one-based global action index. Each constrained window calls the action model once. The joint model inpaints IK solutions for the requested TCP poses during the flow. The OSC model projects each clean action estimate onto cumulative translation and rotation endpoints. The controller uses live TCP feedback as the deadline approaches. At the scheduled tick the adapter measures position and rotation error, records the result in `anchor_checks`, and continues execution even when the measured error exceeds tolerance. Defaults are 0.005 metres and 0.05236 radians; configure `position_tolerance_m` and `orientation_tolerance_rad` as needed. The gripper field commands opening or closing. Contacts, controller limits and infeasible timing can prevent arrival. Task completion comes from the simulator.
+Weights are exported in BF16 safetensors shards for rollout refresh. Verified episode records and policy weights move from SSD to COS. Shards contain model parameters, not optimizer state. These exports support inference with the matching base architecture and processor. Use a fresh run directory for a new job.
 
-If Astra is authenticated on a separate machine, run the bundled stdio worker there. An example with the inference server configured as the SSH alias `gpu`:
-
-```sh
-python -m astrapi.astra_worker ssh -T gpu '/path/to/venv/bin/python -m astrapi.astra_worker --listen /private/runtime/astra.sock'
-```
-
-Set `ASTRAPI_ASTRA_SOCKET=/private/runtime/astra.sock` on the inference server. The runtime directory must already exist. This transfers planning inputs over SSH and keeps login credentials on the worker. Simulation and π inference still run on the inference GPU.
-
-
-## Use another task or robot
-
-Set `adapter` in a JSON config to `your_module:YourAdapter`. Its constructor takes the config. Provide:
-
-- `reset(task, episode, seed) -> (state, sensors)` and `step(action) -> (state, sensors, success)`. Return observation snapshots suitable for concurrent inference.
-- `window(state, sensors, local_targets, committed) -> actions`, shaped `[horizon, action_dim]`. Use `astrapi.rolling.sample_window` with a compatible PyTorch policy and suitable input/output transforms. Preserve the committed commands exactly on output.
-- `plan(state, sensors, meta, turn) -> (guide, targets)` for Astra mode. Global action steps start at one. Targets are keyed by global step and interpreted by the adapter. Return `{"status":"move"}` with future targets or `{"status":"done"}` with an empty mapping. The adapter may call its planner through `astrapi.astra.request` or another backend.
-- `close()` releases the environment. Hardware adapters own actuator limits, feedback checks and stop behavior.
-
-The same executable runs all modes. A custom simulator or robot only needs its own adapter dependencies and model assets.
-
-## Upstream
-
-The π model, preprocessing and inference transforms are derived from [Physical Intelligence openpi](https://github.com/Physical-Intelligence/openpi). Source copyright notices and the Apache-2.0 license are retained. The bundled model patches include Hugging Face Transformers code. LIBERO and checkpoint assets are distributed by their respective projects.
-
-## Additional inference entry points
-
-- For direct numeric Astra control, set `LIBERO_ROOT` and `ASTRAPI_ASTRA_SOCKET`, then run `python -m astrapi.libero_direct results/direct --suite libero_goal --task 8 --initial 0 --budget 300`. Use a fresh output directory for each run.
-- For frozen π0.5 base, set `PI05_BASE_CHECKPOINT` to the converted base checkpoint directory and `PALIGEMMA_TOKENIZER` to the tokenizer file.
-- To use Qwen4-Max as the LIBERO planner, set `planner_model` to `qwen4-max` in an `astra_rtc` config and provide `DASHSCOPE_API_KEY` in the environment.
-- For N0-VTLA on UniVTAC and NeoSim, see the [simulation setup and calibration instructions](examples/n0vtla/README.md).
-
-With `astra_anchor_space: franka_joint`, Astra observes the current joints and returns seven absolute joint angles in radians plus gripper closure (0 open, 1 closed). The policy conditions directly on those rows. Forward kinematics supplies world TCP targets to the existing LIBERO OSC executor; measured anchor errors refer to TCP tracking.
+The episode grouping and response masking follow [PEAR](https://github.com/mit-han-lab/pear/blob/dfcd6610/pear/agent_loop/agent_loop.py) concepts. The group advantage and clipped objective follow [verl](https://github.com/volcengine/verl/blob/8612d0292c38dbe7b104a8c783594f5c57119fa7/verl/trainer/ppo/core_algos.py), implemented with PyTorch FSDP2.

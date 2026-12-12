@@ -1,5 +1,0 @@
-policy_name: AstraPiN0
-instuction_file: null
-action_space: eef
-arms: 2
-prompt: Use both arms to place and stack the bowls

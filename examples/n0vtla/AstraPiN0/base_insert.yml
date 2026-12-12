@@ -1,5 +1,0 @@
-policy_name: AstraPiN0
-instuction_file: null
-action_space: eef
-arms: 1
-prompt: Insert the peg into the hole

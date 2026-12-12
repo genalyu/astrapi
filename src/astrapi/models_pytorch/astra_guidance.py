@@ -5,6 +5,8 @@ import torch
 
 
 def guided_sample(noise, velocity, num_steps, guide):
+    if hasattr(guide, "loss"):
+        return pose_guided_flow(noise, velocity, num_steps, guide)
     if callable(guide):
         return projected_flow(noise, velocity, num_steps, guide)
     target, mask, mode, strength = guide[:4]
@@ -63,4 +65,32 @@ def projected_flow(noise, velocity, num_steps, project):
         v = velocity(x,torch.full((noise.shape[0],),t,device=noise.device))
         clean = project(x-t*v)
         x = clean if not next_t else clean + (next_t/t)*(x-clean)
+    return x
+
+
+def pose_guided_flow(noise, velocity, num_steps, guide):
+    """Guide predicted clean poses through the denoiser Jacobian."""
+    if num_steps < 1:
+        raise ValueError("num_steps must be positive")
+    x = noise
+    for step in range(num_steps):
+        t = 1 - step / num_steps
+        with torch.enable_grad():
+            x = x.detach().requires_grad_(True)
+            time = torch.full((x.shape[0],), t, device=x.device)
+            v = velocity(x, time)
+            clean = x - t * v
+            loss = guide.loss(clean)
+            gradient, = torch.autograd.grad(loss, x)
+
+        # Balance action channels, then choose a correction from the linearized
+        # loss decrease. Both the velocity and the guidance act on the noisy chunk.
+        g = gradient.detach().float()
+        channel_rms = g.square().mean(dim=1, keepdim=True).sqrt()
+        damping = .05 * g.square().mean().sqrt()
+        direction = g / (channel_rms + damping).clamp_min(1e-8)
+        slope = (g * direction).sum().clamp_min(1e-8)
+        step_size = (2 * loss.detach() / slope).clamp(max=2.)
+        correction = guide.guidance_gain * step_size * direction
+        x = x.detach() - v.detach() / num_steps - correction.to(x.dtype)
     return x
