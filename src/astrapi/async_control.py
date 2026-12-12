@@ -119,13 +119,33 @@ def expired_close_plan(goals, states, tolerance):
 
 def segment(adapter, state, sensors, target, remaining):
     cfg = adapter.config
+    adapter.retries = 0
+    adapter.skipped = 0
+    adapter.retry_s = 0.0
     if target is not None:
         cpu = torch.get_rng_state()
         gpu = torch.cuda.get_rng_state(adapter.device)
         for h in range(5, min(50, remaining) + 1, 5):
+            # No clipped translation can exceed h times the OSC scale.
+            if (
+                np.linalg.norm(
+                    np.maximum(
+                        abs(target[:3] - state[:3]) - h * abs(adapter.scale[:3]), 0
+                    )
+                )
+                > cfg["position_tolerance_m"] + 1e-6
+            ):
+                adapter.model.sample_noise(
+                    (1, h, adapter.model.config.action_dim), adapter.device
+                )
+                adapter.skipped += 1
+                continue
+            t = time.monotonic()
             try:
                 return adapter.window(state, sensors, target, h), True
             except ValueError as exc:
+                adapter.retries += 1
+                adapter.retry_s += time.monotonic() - t
                 if str(exc) != "Policy missed constrained endpoint":
                     raise
         torch.set_rng_state(cpu)
@@ -259,12 +279,16 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
             ):
                 active.clear()
                 target = None
+        before = time.monotonic()
         poses, used = segment(adapter, state, sensors, target, limit - start)
+        pi_s = time.monotonic() - before
+        render_start = adapter.render_s
         if target is not None and not used:
             if not decision["executed_rows"]:
                 record["status"] = "rejected"
             active.clear()
-        for pose in poses:
+        for k, pose in enumerate(poses):
+            adapter.skip_rgb = k + 1 < len(poses)
             # Never fast-forward to make up for a slow policy or simulator step.
             wait = deadline - time.monotonic()
             if wait > 0:
@@ -277,7 +301,17 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
             if done or adapter.tick >= limit:
                 break
         count = adapter.tick - start
-        seg = dict(start=start, end=adapter.tick, t=ticks[-1] - began, guided=used)
+        seg = dict(
+            pi_s=pi_s,
+            retries=adapter.retries,
+            skipped=adapter.skipped,
+            retry_s=adapter.retry_s,
+            render_s=adapter.render_s - render_start,
+            start=start,
+            end=adapter.tick,
+            t=ticks[-1] - began,
+            guided=used,
+        )
         if used:
             if not decision["executed_rows"]:
                 turns.append(decision)

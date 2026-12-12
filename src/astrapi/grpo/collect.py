@@ -6,7 +6,7 @@ from pathlib import Path
 from . import rpc
 
 
-def episode(root, group, step, lane):
+def episode(root, group, step, lane, slot=0):
     task = (group + 2) % 10
     index = (group // 10) % 50
     seed = 7 + group // 10
@@ -17,10 +17,14 @@ def episode(root, group, step, lane):
         for attempt in range(120):
             try:
                 if group == 0:
-                    rpc.call(os.environ["ROLLOUT_HOST"], 24700 + lane, step=step)
+                    rpc.call(
+                        os.environ["ROLLOUT_HOST"],
+                        24700 + lane % int(os.getenv("ROLLOUT_REPLICAS", "4")),
+                        step=step,
+                    )
                 out = rpc.call(
                     os.environ["SIM_HOST"],
-                    24800 + lane,
+                    24800 + lane + 8 * slot,
                     step=step,
                     group=group,
                     task=task,
@@ -34,13 +38,21 @@ def episode(root, group, step, lane):
                 time.sleep(5)
         if not (out["success"] or out["steps"] == out["limit"]):
             raise RuntimeError("Incomplete episode")
-        out.update(task=task, index=index, seed=seed, lane=lane, step=step, group=group)
+        out.update(
+            slot=slot,
+            task=task,
+            index=index,
+            seed=seed,
+            lane=lane,
+            step=step,
+            group=group,
+        )
         out["reward"] = float(out["success"]) * (1 - 0.2 * out["steps"] / out["limit"])
         temp = dest.with_suffix(".tmp")
         temp.write_text(json.dumps(out, allow_nan=False, separators=(",", ":")))
         temp.replace(dest)
     result = json.loads(dest.read_text())
-    if result.get("control") != "async-wall-v1":
+    if result.get("slot", 0) != slot or result.get("control") != "async-wall-v1":
         raise RuntimeError("Mixed execution protocols")
     applied = {s["request"] for s in result["segments"] if s["guided"]}
     if applied != {t["request"] for t in result["turns"]}:

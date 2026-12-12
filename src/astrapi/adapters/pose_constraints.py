@@ -55,14 +55,23 @@ class OSCGuidance:
         scale = tensor(self.scale)
         targets = dict(self.targets)
         loss = rows.sum() * 0
+        # Rodrigues in FP32, batched over the horizon. sinc is regular at zero.
+        with torch.autocast(device_type=latent.device.type, enabled=False):
+            v = rows[:, 3:6] * scale[3:]
+            x, y, z = v.unbind(-1)
+            zero = torch.zeros_like(x)
+            skew = torch.stack([zero, -z, y, z, zero, -x, -y, x, zero], -1).reshape(
+                -1, 3, 3
+            )
+            theta = v.norm(dim=-1)[:, None, None] / torch.pi
+            increments = (
+                torch.eye(3, device=v.device)
+                + theta.sinc() * skew
+                + 0.5 * (theta / 2).sinc().square() * (skew @ skew)
+            )
         for i, row in enumerate(rows):
             pos = pos + row[:3] * scale[:3]
-            v = row[3:6] * scale[3:]
-            zero = v[0] * 0
-            skew = torch.stack(
-                [zero, -v[2], v[1], v[2], zero, -v[0], -v[1], v[0], zero]
-            ).reshape(3, 3)
-            rot = torch.matrix_exp(skew) @ rot
+            rot = increments[i] @ rot
             if i in targets:
                 goal = targets[i]
                 desired = tensor(Rotation.from_rotvec(goal[3:6]).as_matrix())

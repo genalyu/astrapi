@@ -1,4 +1,4 @@
-"""One isolated LIBERO process per trajectory lane, two lanes per simulation GPU."""
+"""One isolated LIBERO process per trajectory lane, up to four lanes per simulation GPU."""
 
 import os
 from . import rpc
@@ -16,10 +16,10 @@ def main():
         def plan(packet, turn):
             return rpc.call(
                 os.environ["ROLLOUT_HOST"],
-                24700 + lane,
+                24700 + lane % int(os.getenv("ROLLOUT_REPLICAS", "4")),
                 step=step,
                 packet=packet,
-                seed=(group * 8 + lane) * 1000 + turn,
+                seed=(group * 8 + lane % 8) * 1000 + turn,
             )
 
         return run_episode(

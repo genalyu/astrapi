@@ -135,6 +135,23 @@ class LiberoAdapter:
             obs["robot0_eef_quat"]
         ).inv() * Rotation.from_matrix(ctrl.ee_ori_mat)
         sim = self.env.env.sim
+        import time
+
+        self.render_s = 0.0
+        self.skip_rgb = False
+        render = sim.render
+        frames = {}
+
+        def timed_render(*args, **kwargs):
+            key = kwargs.get("camera_name", str(args))
+            if self.skip_rgb and key in frames:
+                return frames[key]
+            t = time.monotonic()
+            frames[key] = render(*args, **kwargs)
+            self.render_s += time.monotonic() - t
+            return frames[key]
+
+        sim.render = timed_render
         body = sim.model.body_name2id("robot0_base")
         self.robot_base = (
             sim.data.body_xpos[body].copy(),

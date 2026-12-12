@@ -2,13 +2,16 @@
 
 import fcntl, hashlib, os, shutil
 from pathlib import Path
-import requests, torch
+import requests, torch, time
+from concurrent.futures import ThreadPoolExecutor
 from safetensors.torch import load_file
 from . import rpc
-from .policy import load, sample
+from .policy import load
+from .decode import Decoder
 
 
 def refresh(model, version):
+    started = time.monotonic()
     base = Path(os.environ["CLUSTER_DIR"])
     folder = base / "active" / str(version)
     folder.mkdir(parents=True, exist_ok=True)
@@ -30,7 +33,9 @@ def refresh(model, version):
         ready = folder / "ready"
         if not ready.exists():
             manifest = get("manifest.json").json()
-            for name, sha in manifest.items():
+
+            def fetch(name):
+                sha = manifest[name]
                 if Path(name).name != name or not name.endswith(".safetensors"):
                     raise ValueError(name)
                 digest = hashlib.sha256()
@@ -40,15 +45,27 @@ def refresh(model, version):
                         f.write(block)
                 if digest.hexdigest() != sha:
                     raise ValueError("weight digest mismatch")
+
+            with ThreadPoolExecutor(6) as pool:
+                list(pool.map(fetch, manifest))
             ready.touch()
             previous = folder.parent / str(version - 1)
             if previous.is_dir():
                 shutil.rmtree(previous)
+    downloaded = time.monotonic()
     params = dict(model.named_parameters())
     with torch.no_grad():
         for file in sorted(folder.glob("*.safetensors")):
             for name, tensor in load_file(file).items():
-                params.pop(name).copy_(tensor)
+                params.pop(name).copy_(tensor, non_blocking=True)
+    torch.cuda.synchronize()
+    print(
+        "refresh",
+        version,
+        downloaded - started,
+        time.monotonic() - downloaded,
+        flush=True,
+    )
     if params:
         raise ValueError(f"Missing {len(params)} parameters")
 
@@ -57,34 +74,10 @@ def main():
     rank = int(os.environ["RANK"])
     proc, model = load(os.environ["MODEL"], "cuda:0")
     model.eval().requires_grad_(False)
-    version = 0
-
-    def handle(step, packet=None, seed=None):
-        nonlocal version
-        if step != version:
-            if step < version:
-                raise ValueError("stale rollout request")
-            refresh(model, step)
-            version = step
-        if packet is None:
-            return version
-        import time
-
-        start = time.monotonic()
-        print("generating", rank, seed, time.time(), flush=True)
-        result = sample(proc, model, packet, seed)
-        print(
-            "complete",
-            rank,
-            seed,
-            time.time(),
-            time.monotonic() - start,
-            len(result["ids"]),
-            flush=True,
-        )
-        return result
-
-    rpc.serve(os.environ["ROLLOUT_HOST"], 24700 + rank, handle)
+    slots = int(os.getenv("ENV_COUNT", "16")) // int(os.getenv("ROLLOUT_REPLICAS", "4"))
+    assert slots in (1, 2, 4)
+    decoder = Decoder(proc, model, refresh, slots)
+    rpc.serve(os.environ["ROLLOUT_HOST"], 24700 + rank, decoder.submit, workers=slots)
 
 
 if __name__ == "__main__":

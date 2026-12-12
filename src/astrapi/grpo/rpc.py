@@ -46,24 +46,31 @@ def call(host, port, **body):
     return reply["ok"]
 
 
-def serve(host, port, handle):
+def serve(host, port, handle, workers=1):
+    from concurrent.futures import ThreadPoolExecutor
+
     root = Path(os.environ["CLUSTER_DIR"])
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(root / "server.crt", root / "server.key")
-    with socket.create_server((host, port)) as server:
-        print("ready", host, port, flush=True)
-        while True:
-            raw, _ = server.accept()
-            try:
-                with raw, ctx.wrap_socket(raw, server_side=True) as sock:
-                    sock.settimeout(21600)
-                    secret, body = read(sock)
-                    if not hmac.compare_digest(secret, key()):
-                        continue
-                    try:
-                        send(sock, dict(ok=handle(**body)))
-                    except Exception as exc:
-                        traceback.print_exc()
-                        send(sock, dict(error=str(exc)[:500]))
-            except (ValueError, OSError):
-                traceback.print_exc()
+
+    def serve_one(raw):
+        try:
+            with raw, ctx.wrap_socket(raw, server_side=True) as sock:
+                sock.settimeout(21600)
+                secret, body = read(sock)
+                if not hmac.compare_digest(secret, key()):
+                    return
+                try:
+                    send(sock, dict(ok=handle(**body)))
+                except Exception as exc:
+                    traceback.print_exc()
+                    send(sock, dict(error=str(exc)[:500]))
+        except (ValueError, OSError):
+            traceback.print_exc()
+
+    with ThreadPoolExecutor(workers) as pool:
+        with socket.create_server((host, port)) as server:
+            print("ready", host, port, flush=True)
+            while True:
+                raw, _ = server.accept()
+                pool.submit(serve_one, raw)
