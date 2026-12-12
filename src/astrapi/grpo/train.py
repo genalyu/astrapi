@@ -8,7 +8,7 @@ import torch.distributed as dist
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 from .collect import episode
 from .policy import load, response_logps
-from .storage import archive, export
+from .storage import archive, export, persist, release_snapshot
 from . import rpc
 
 
@@ -176,12 +176,18 @@ def main(state=None, version=0, start_group=0):
         os.environ["ROLLOUT_HOST"] = os.environ["SIM_HOST"]
         reconcile(model, Path(os.environ["CLUSTER_DIR"]) / "export" / str(version))
     width = int(os.getenv("ENV_COUNT", "16"))
-    assert width in (8, 16)
+    assert width in (8, 16, 24, 32)
+    interval = int(os.getenv("SAVE_EVERY", "1"))
+    if interval < 1:
+        raise ValueError("SAVE_EVERY must be positive")
     end = int(os.getenv("GROUPS_TO_RUN", "500"))
     assert width % int(os.getenv("ROLLOUT_REPLICAS", "4")) == 0
     collectors = ThreadPoolExecutor(width // 8)
     pool = ThreadPoolExecutor(2)
     pending = []
+    snapshots = ThreadPoolExecutor(1)
+    saves = []
+    latest = None
     # Optional bootstrap collector uses the same immutable episode cache.
     if os.getenv("BOOTSTRAP_PID"):
         while Path("/proc/" + os.environ["BOOTSTRAP_PID"]).exists():
@@ -277,7 +283,15 @@ def main(state=None, version=0, start_group=0):
                     )
                 )
             t = time.monotonic()
+            if rank == 0 and latest is not None:
+                release_snapshot(latest)
+                latest = None
             path = export(model, version)
+            if rank == 0:
+                if version % interval == 0:
+                    saves.append(snapshots.submit(persist, path, cos))
+                else:
+                    latest = path
             exported = time.monotonic() - t
             # One version fence per replica, including any terminal decode.
             replicas = int(os.getenv("ROLLOUT_REPLICAS", "4"))
@@ -307,11 +321,11 @@ def main(state=None, version=0, start_group=0):
                 )
                 print("timing", timing, flush=True)
                 run.log(dict(rollout_version=version, **timing))
-                pending.append(
-                    pool.submit(
-                        archive, path, cos / "weights" / str(version), release=True
-                    )
-                )
+                if version % interval == 0:
+                    # Keep the transport snapshot until both readers finish.
+                    saves.append(snapshots.submit(release_snapshot, path, saves[-1]))
+                while saves and (saves[0].done() or len(saves) > 4):
+                    saves.pop(0).result()
         if rank == 0:
             for log, metrics in logs:
                 (log / "metrics.json").write_text(json.dumps(metrics))
@@ -321,6 +335,12 @@ def main(state=None, version=0, start_group=0):
             while pending and (len(pending) > 4 or pending[0].done()):
                 pending.pop(0).result()
         dist.barrier()
+    if rank == 0 and latest is not None:
+        persist(latest, cos)
+        release_snapshot(latest)
+    for f in saves:
+        f.result()
+    snapshots.shutdown()
     for f in pending:
         f.result()
     pool.shutdown()

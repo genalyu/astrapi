@@ -75,7 +75,7 @@ def main():
     proc, model = load(os.environ["MODEL"], "cuda:0")
     model.eval().requires_grad_(False)
     slots = int(os.getenv("ENV_COUNT", "16")) // int(os.getenv("ROLLOUT_REPLICAS", "4"))
-    assert slots in (1, 2, 4)
+    assert slots in (1, 2, 4, 6, 8)
     decoder = Decoder(proc, model, refresh, slots)
     rpc.serve(os.environ["ROLLOUT_HOST"], 24700 + rank, decoder.submit, workers=slots)
 

@@ -1,4 +1,4 @@
-"""One isolated LIBERO process per trajectory lane, up to four lanes per simulation GPU."""
+"""One isolated LIBERO process per trajectory lane, up to eight lanes per simulation GPU."""
 
 import os
 from . import rpc

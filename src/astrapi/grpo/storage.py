@@ -60,7 +60,16 @@ def _verified_copy(source, dest):
 @torch.no_grad()
 def export(policy, version):
     root = Path(os.environ["CLUSTER_DIR"]) / "export" / str(version)
-    root.mkdir(parents=True, exist_ok=True)
+    if dist.get_rank() == 0:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        ram = os.getenv("SNAPSHOT_RAM")
+        if ram:
+            stage = Path(ram).resolve() / str(version)
+            stage.mkdir(parents=True, mode=0o700, exist_ok=False)
+            root.symlink_to(stage, target_is_directory=True)
+        else:
+            root.mkdir(exist_ok=False)
+    dist.barrier()
     rank = dist.get_rank()
     weights = {}
     manifest = {}
@@ -95,3 +104,37 @@ def export(policy, version):
         (root / "manifest.json").write_text(json.dumps(manifest))
     dist.barrier()
     return root
+
+
+def persist(path, cos):
+    """Background durable copy. Never mutate the snapshot served to rollout."""
+    local = path
+    if path.is_symlink():
+        local = Path(os.environ["CLUSTER_DIR"]) / "checkpoints" / path.name
+        local.mkdir(parents=True, exist_ok=True)
+        manifest = json.loads((path / "manifest.json").read_text())
+        from concurrent.futures import ThreadPoolExecutor
+
+        def copy(name):
+            shutil.copyfile(path / name, local / name)
+            if digest(local / name) != manifest[name]:
+                raise IOError(name)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(copy, manifest))
+        shutil.copyfile(path / "manifest.json", local / "manifest.json")
+    archive(local, cos / "weights" / path.name, release=local != path)
+    print("checkpoint verified", path.name, flush=True)
+
+
+def release_snapshot(path, writer=None):
+    if writer is not None:
+        writer.result()
+    if path.is_symlink():
+        stage = Path(os.environ["SNAPSHOT_RAM"]).resolve() / path.name
+        if path.resolve() != stage:
+            raise ValueError("unexpected snapshot link")
+        path.unlink()
+        shutil.rmtree(stage)
+    else:
+        shutil.rmtree(path)
