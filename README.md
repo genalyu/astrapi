@@ -34,3 +34,13 @@ Each group shares an initial state and π seed. Sampling uses independent seeds,
 Weights are exported in BF16 safetensors shards for rollout refresh. Verified episode records and policy weights move from SSD to COS. Shards contain model parameters, not optimizer state. These exports support inference with the matching base architecture and processor. Use a fresh run directory for a new job.
 
 The episode grouping and response masking follow [PEAR](https://github.com/mit-han-lab/pear/blob/dfcd6610/pear/agent_loop/agent_loop.py) concepts. The group advantage and clipped objective follow [verl](https://github.com/volcengine/verl/blob/8612d0292c38dbe7b104a8c783594f5c57119fa7/verl/trainer/ppo/core_algos.py), implemented with PyTorch FSDP2.
+
+### Anchor delivery
+
+Qwen inference and GRPO use streaming anchors by default. Set
+`ASTRAPI_STREAM_ANCHORS=0` on both the simulator and trainer before launch
+to wait for the full route. Set it to `1` to stream again. Use a fresh
+episode cache when changing modes. The standalone inference CLI also accepts
+`--stream-anchors` and `--no-stream-anchors`. Streaming requires an
+OpenAI-compatible SSE endpoint. The Astra CLI bridge only returns complete
+routes. In both modes π continues executing while planning is in flight.

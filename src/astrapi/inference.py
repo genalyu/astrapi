@@ -4,10 +4,12 @@ import argparse, base64, io, json, os
 import numpy as np
 from PIL import Image
 from .pear_anchors import observation
+from .mode import stream_anchors
 
 
 def settings():
     return dict(
+        stream_anchors=stream_anchors(),
         libero_root=os.environ["LIBERO_ROOT"],
         checkpoint=os.environ["ASTRAPI_CHECKPOINT"],
         suite="libero_goal",
@@ -79,14 +81,22 @@ def main():
     p.add_argument("--task", type=int, required=True)
     p.add_argument("--index", type=int, default=0)
     p.add_argument("--seed", type=int, default=7)
+    p.add_argument(
+        "--stream-anchors",
+        action=argparse.BooleanOptionalAction,
+        default=stream_anchors(),
+    )
     args = p.parse_args()
-    adapter = LiberoAdapter(settings())
+    adapter = LiberoAdapter(dict(settings(), stream_anchors=args.stream_anchors))
     try:
-        planner = (
-            None
-            if args.planner == "pi"
-            else lambda packet, _: request(args.planner, packet)
-        )
+
+        def planner(packet, turn, on_row=None):
+            return request(args.planner, packet, on_row=on_row)
+
+        planner.streaming = args.stream_anchors and args.planner in ("max", "qwen38")
+        planner.inference_only = True
+        if args.planner == "pi":
+            planner = None
         result = run_episode(adapter, args.task, args.index, args.seed, planner)
         del result["turns"]
         print(json.dumps(result))

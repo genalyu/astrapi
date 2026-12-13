@@ -212,9 +212,11 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 row = np.asarray(chunk["anchor"], dtype=float)
                 if row.shape != (7,) or not np.isfinite(row).all():
                     raise ValueError("Bad anchor")
-                if not chunk["ids"] or not len(chunk["ids"]) == len(
-                    chunk["old"]
-                ) == len(chunk["support"]):
+                if getattr(planner, "inference_only", False):
+                    chunk = dict(chunk, ids=[], old=[], support=[])
+                elif not chunk["ids"] or not (
+                    len(chunk["ids"]) == len(chunk["old"]) == len(chunk["support"])
+                ):
                     raise ValueError("Token mismatch")
                 stream_decision["anchors"].append(chunk["anchor"])
                 for key in ("ids", "support", "old"):

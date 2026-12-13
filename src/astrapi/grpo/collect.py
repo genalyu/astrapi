@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json, os, time
 from pathlib import Path
 from . import rpc
+from ..mode import stream_anchors
 
 
 def episode(root, group, step, lane, slot=0):
@@ -52,7 +53,9 @@ def episode(root, group, step, lane, slot=0):
         temp.write_text(json.dumps(out, allow_nan=False, separators=(",", ":")))
         temp.replace(dest)
     result = json.loads(dest.read_text())
-    if result.get("slot", 0) != slot or result.get("control") != "stream-wall-v2":
+    if result.get("slot", 0) != slot or result.get("control") != (
+        "stream-wall-v2" if stream_anchors() else "async-wall-v1"
+    ):
         raise RuntimeError("Mixed execution protocols")
     applied = {s["request"] for s in result["segments"] if s["guided"]}
     if applied != {t["request"] for t in result["turns"]}:
