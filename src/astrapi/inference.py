@@ -86,8 +86,19 @@ def main():
         action=argparse.BooleanOptionalAction,
         default=stream_anchors(),
     )
+    p.add_argument(
+        "--reject-origin-return",
+        action="store_true",
+        help="Skip stale streaming prefixes confined to the original TCP position",
+    )
     args = p.parse_args()
-    adapter = LiberoAdapter(dict(settings(), stream_anchors=args.stream_anchors))
+    adapter = LiberoAdapter(
+        dict(
+            settings(),
+            stream_anchors=args.stream_anchors,
+            reject_origin_return=args.reject_origin_return,
+        )
+    )
     try:
 
         def planner(packet, turn, on_row=None):

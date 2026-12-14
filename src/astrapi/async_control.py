@@ -110,6 +110,14 @@ def matched_prefix(goals, states, reached):
     return index
 
 
+def stale_origin(origin, current, rows, tolerance):
+    """Reject a delayed stationary prefix but preserve a planned return trip."""
+    if np.linalg.norm(current[:3] - origin[:3]) <= 2 * tolerance:
+        return False
+    offsets_cm = np.cumsum(np.asarray(rows, dtype=float)[:, :3], axis=0)
+    return bool(np.all(np.linalg.norm(offsets_cm, axis=1) <= 100 * tolerance))
+
+
 def expired_close_plan(goals, states, tolerance):
     """Detect a delayed approach-and-close plan after a measured close and departure."""
     if len(goals) < 2 or goals[-1][6] <= 0 or any(g[6] >= 0 for g in goals[:-1]):
@@ -232,6 +240,13 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 reason = "candidate"
                 if skipped > j:
                     reason = "passed"
+                elif cfg.get("reject_origin_return") and stale_origin(
+                    snapshot,
+                    state,
+                    stream_decision["anchors"],
+                    cfg["position_tolerance_m"],
+                ):
+                    reason = "stale_origin"
                 elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
                     reason = "expired_close"
                 elif (
@@ -389,6 +404,19 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
             )
         while active and reached(state, active[0][3]):
             active.popleft()
+        # A queued row may become stale while an earlier segment executes.
+        while streaming and active and cfg.get("reject_origin_return"):
+            queued, rec, idx, _ = active[0]
+            if not stale_origin(
+                states[queued["source"]],
+                state,
+                queued["anchors"][: idx + 1],
+                cfg["position_tolerance_m"],
+            ):
+                break
+            active.popleft()
+            if not queued["executed_rows"]:
+                rec["status"] = "stale_origin"
         target = None
         if active:
             decision, record, j, target = active.popleft()
