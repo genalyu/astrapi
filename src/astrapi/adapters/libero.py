@@ -103,16 +103,19 @@ class LiberoAdapter:
         bddl = (
             Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
         )
-        self.env = OffScreenRenderEnv(
-            bddl_file_name=str(bddl),
-            camera_heights=256,
-            camera_widths=256,
-            controller="OSC_POSE",
-            camera_depths=False,
-            horizon=max(1000, self.config["max_steps"] + 11),
-        )
-        self.env.seed(seed)
-        self.env.reset()
+        from .mesh_assets import in_memory_meshes
+
+        with in_memory_meshes():
+            self.env = OffScreenRenderEnv(
+                bddl_file_name=str(bddl),
+                camera_heights=256,
+                camera_widths=256,
+                controller="OSC_POSE",
+                camera_depths=False,
+                horizon=max(1000, self.config["max_steps"] + 11),
+            )
+            self.env.seed(seed)
+            self.env.reset()
         if demo_state is not None:
             obs = self.env.set_init_state(demo_state.copy())
         else:
