@@ -1,7 +1,6 @@
 """LIBERO OSC_POSE adapter for the 10-action pi0.5 LIBERO checkpoint."""
 
 import dataclasses
-from collections import deque
 import json
 import os
 from pathlib import Path
@@ -162,67 +161,7 @@ class LiberoAdapter:
         )
         self.tick = 0
         self.scale = np.asarray(ctrl.output_max) / np.asarray(ctrl.input_max)
-        env = self.env.env
-        self.grasp_geometry = [
-            (obj.name, obj.contact_geoms, env.sim.model.body_name2id(obj.root_body))
-            for obj in env.objects
-        ]
-        gripper_geoms = env.robots[0].gripper.important_geoms
-        self.finger_geoms = [
-            gripper_geoms[f"{side}_finger"] + gripper_geoms[f"{side}_fingerpad"]
-            for side in ("left", "right")
-        ]
-        self.grasp_history = deque(maxlen=4)
-        self.carry_object = None
-        self.grasp_tick = None
-        self.grasp_start = None
-        self.last_grasp_contact = None
-        self.carrying = False
         return self.pack(obs)
-
-    def update_grasp(self, state):
-        env = self.env.env
-        width = abs(state[6] - state[7])
-        bodies = env.sim.data.body_xpos
-        self.grasp_history.append((state[:3].copy(), bodies.copy()))
-        contact = next(
-            (
-                (name, body_id)
-                for name, geoms, body_id in self.grasp_geometry
-                if width <= 0.073
-                and all(
-                    env.check_contact(finger, geoms) for finger in self.finger_geoms
-                )
-            ),
-            None,
-        )
-        if contact is not None:
-            object_name, body_id = contact
-            if object_name != self.carry_object:
-                self.carry_object = object_name
-                self.grasp_tick = self.tick
-                self.grasp_start = bodies[body_id].copy()
-                self.carrying = False
-            self.last_grasp_contact = self.tick
-            prior_tcp, prior_bodies = self.grasp_history[0]
-            tcp_motion = state[:3] - prior_tcp
-            object_motion = bodies[body_id] - prior_bodies[body_id]
-            # A rim can ride on a finger before both pads make contact.
-            moving_with_hand = (
-                np.linalg.norm(object_motion) >= 0.008
-                and np.linalg.norm(object_motion - tcp_motion) <= 0.008
-            )
-            self.carrying |= (
-                moving_with_hand
-                or np.linalg.norm(bodies[body_id] - self.grasp_start) >= 0.025
-            )
-        elif self.last_grasp_contact is not None and (
-            self.tick - self.last_grasp_contact > 3 or width > 0.073
-        ):
-            self.carry_object = None
-            self.grasp_tick = None
-            self.last_grasp_contact = None
-            self.carrying = False
 
     def pack(self, obs):
         state = np.r_[

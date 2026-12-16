@@ -6,7 +6,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
-def inputs(stats, state, j, goal, h):
+def inputs(stats, state, j, goal, h, torch_device=None):
     # Absolute XYZ and rotation columns are trained as deltas; gap is absolute.
     start = np.array(state[j : j + 10], np.float32)
     start[9] = 0
@@ -16,6 +16,17 @@ def inputs(stats, state, j, goal, h):
     target = np.r_[
         goal[:3], Rotation.from_rotvec(goal[3:6]).as_matrix().T.ravel(), goal[6]
     ]
+    if torch_device is not None:
+        import torch
+
+        return (
+            j,
+            h - 1,
+            *(
+                torch.as_tensor(t, device=torch_device, dtype=torch.float32)
+                for t in (start + lo, span / 2, target)
+            ),
+        )
     return tuple(
         map(
             jnp.asarray,

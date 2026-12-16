@@ -27,7 +27,7 @@ def pose(x, j):
 
 
 def measured(x):
-    return {arm: observation(pose(x, j), BASE) for arm, j in ARMS.items()}
+    return {arm: observation(pose(x, j), BASE) for arm, j in ARMS.items() if j < len(x)}
 
 
 def reached(x, g):
@@ -81,7 +81,7 @@ class DashPlanner:
     def __call__(self, packet, number, receive):
         import requests
 
-        prompt = f"""Task: {packet["task"]}. Place mature red clusters in the blue basket. External, left and right wrist RGB. Tick {packet["tick"]}. Measured TCP per arm in its own fixed base [x,y,z,roll,pitch,yaw,width]: {packet["tcp"]}. Lengths cm, angles radians. Plan ordered future TCP key poses through completion. Return JSON only {{"anchors":[["left",dx,dy,dz,droll,dpitch,dyaw,dwidth],...]}}. At least one row. Use "left" or "right". First delta per arm is from its measured state, each subsequent delta from that arm's preceding target. Add translation in base axes and fixed-axis RPY (Rz Ry Rx). Positive width change opens, negative closes, zero holds. Preserve grasp through transport. History [start tick,row,planned endpoint step,actual published steps,measured TCP]: {json.dumps(packet["history"])}"""
+        prompt = f"""Task: {packet["task"]}. {packet.get("views", "External, left and right wrist RGB.")} Tick {packet["tick"]}. Measured TCP per arm in its own fixed base [x,y,z,roll,pitch,yaw,width]: {packet["tcp"]}. Lengths cm, angles radians. Plan ordered future TCP key poses through completion. Return JSON only {{"anchors":[["left",dx,dy,dz,droll,dpitch,dyaw,dwidth],...]}}. At least one row. {packet.get("arms", "Use left or right.")} First delta per arm is from its measured state, each subsequent delta from that arm's preceding target. Add translation in base axes and fixed-axis RPY (Rz Ry Rx). Positive width change opens, negative closes, zero holds. Preserve grasp through transport. History [start tick,row,planned endpoint step,actual published steps,measured TCP]: {json.dumps(packet["history"])}"""
         content = [dict(type="text", text=prompt)]
         for image in packet["rgb"]:
             b = io.BytesIO()
@@ -141,7 +141,7 @@ class Stream:
         self.pending = None
         self.number = 0
 
-    def next(self, tick, state, samples, packet, grasp=None):
+    def next(self, tick, state, samples, packet):
         if self.pending:
             start, row, h = self.pending
             self.history.append([start, row, h, tick - start, measured(state)])
@@ -161,13 +161,14 @@ class Stream:
                     break
                 arm = row[0]
                 j = ARMS[arm]
+                if j >= len(state):
+                    continue
                 rows = self.rows[arm]
                 rows.append(row[1:])
                 elapsed = [pose(x, j) for x in self.trace]
                 goals = world_route(elapsed[0], BASE, np.array(rows))
                 skip = matched_prefix(goals, elapsed, reached)
                 self.active = [a for a in self.active if a[0][0] != arm or a[1] >= skip]
-                carrying, when = (grasp or {}).get(arm, (False, None))
                 status = stream_status(
                     goals,
                     elapsed,
@@ -176,8 +177,6 @@ class Stream:
                     CFG,
                     tick,
                     self.source,
-                    carrying,
-                    when,
                     self.used,
                     None,
                 )
@@ -203,11 +202,6 @@ class Stream:
             arm = row[0]
             j = ARMS[arm]
             now = pose(state, j)
-            carrying, when = (grasp or {}).get(arm, (False, None))
-            if carrying and self.source < when and g[6] < 0:
-                self.active.clear()
-                self.emit("stale_open", arm)
-                break
             if not reached(now, g) and not stale_origin(
                 pose(self.trace[0], j), now, self.rows[arm][: i + 1], 0.035
             ):

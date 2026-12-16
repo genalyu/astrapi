@@ -255,7 +255,7 @@ def main(state=None, version=0, start_group=0):
                 sim_hz=sum(ep["steps"] for ep in episodes)
                 / sum(ep["control_s"] for ep in episodes),
                 stale_fraction=sum(
-                    q["status"] in ("expired_close", "stale_open", "stale_motion")
+                    q["status"] in ("expired_close", "stale_motion")
                     for q in replies
                 )
                 / max(1, len(replies)),

@@ -151,8 +151,6 @@ def stream_status(
     cfg,
     start,
     source,
-    carrying,
-    grasp_tick,
     executed,
     remaining,
 ):
@@ -170,8 +168,6 @@ def stream_status(
         reason = "stale_origin"
     elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
         reason = "expired_close"
-    elif carrying and source < grasp_tick and goals[j][6] < 0:
-        reason = "stale_open"
     elif (
         start - source > 50
         and np.linalg.norm(state[:3] - snapshot[:3]) > 3 * cfg["position_tolerance_m"]
@@ -290,8 +286,6 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                     cfg,
                     start,
                     source,
-                    adapter.carrying,
-                    adapter.grasp_tick,
                     stream_decision["executed_rows"],
                     limit - start,
                 )
@@ -355,10 +349,6 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 reason = "passed"
             elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
                 reason = "expired_close"
-            elif (
-                adapter.carrying and source < adapter.grasp_tick and remaining[0][6] < 0
-            ):
-                reason = "stale_open"
             elif (
                 start - source > 50
                 and np.linalg.norm(state[:3] - snapshot[:3])
@@ -453,13 +443,6 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
         target = None
         if active:
             decision, record, j, target = active.popleft()
-            if (
-                adapter.carrying
-                and decision["source"] < adapter.grasp_tick
-                and target[6] < 0
-            ):
-                active.clear()
-                target = None
         before = time.monotonic()
         poses, used = segment(adapter, state, sensors, target, limit - start)
         pi_s = time.monotonic() - before
@@ -478,7 +461,6 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
             state, sensors, done = adapter.step(pose)
             ticks.append(time.monotonic())
             states.append(state.copy())
-            adapter.update_grasp(state)
             if done or adapter.tick >= limit:
                 break
         count = adapter.tick - start

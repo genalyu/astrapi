@@ -1,0 +1,27 @@
+--- a/src/openpi/models_pytorch/vtla_prior_pytorch.py
++++ b/src/openpi/models_pytorch/vtla_prior_pytorch.py
+@@ -1004,3 +1004,3 @@
+     @torch.no_grad()
+-    def sample_actions(self, device, observation, noise=None, num_steps=10, rtc_prefix=None, rtc_prefix_length=0):
++    def sample_actions(self, device, observation, noise=None, num_steps=10, rtc_prefix=None, rtc_prefix_length=0, guide=None):
+         """Inference sampler. Gate OFF -> base PI0Pytorch.sample_actions (byte-identical, the
+@@ -1009,6 +1009,6 @@
+             return super().sample_actions(device, observation, noise=noise, num_steps=num_steps, rtc_prefix=rtc_prefix, rtc_prefix_length=rtc_prefix_length)
+-        return self._sample_actions_prior(device, observation, noise=noise, num_steps=num_steps, rtc_prefix=rtc_prefix, rtc_prefix_length=rtc_prefix_length)
++        return self._sample_actions_prior(device, observation, noise=noise, num_steps=num_steps, rtc_prefix=rtc_prefix, rtc_prefix_length=rtc_prefix_length,guide=guide)
+
+     @torch.no_grad()
+-    def _sample_actions_prior(self, device, observation, noise=None, num_steps=10, rtc_prefix=None, rtc_prefix_length=0):
++    def _sample_actions_prior(self, device, observation, noise=None, num_steps=10, rtc_prefix=None, rtc_prefix_length=0, guide=None):
+         """Prior-mode sampling. z is predicted from the CURRENT observation (no future tactile
+@@ -1046,6 +1046,6 @@
+         for _ in range(num_steps):
+-            v_t = self._denoise_step_with_z(
+-                state, prefix_pad_masks, past_key_values, x_t, step_time(time, bsize, rtc_mask), z, g=g, g_mask=g_mask
+-            )
+-            x_t = clamp_prefix(x_t + dt * v_t, rtc_prefix, rtc_mask)
++            from astrapi.adapters.eef_torch import step
++            def velocity(x):
++                return self._denoise_step_with_z(state,prefix_pad_masks,past_key_values,x,step_time(time,bsize,rtc_mask),z,g=g,g_mask=g_mask)
++            x_t=clamp_prefix(step(x_t,time,dt,velocity,guide,rtc_mask),rtc_prefix,rtc_mask)
+             time += dt
