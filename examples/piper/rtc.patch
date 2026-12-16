@@ -1,0 +1,25 @@
+--- a/src/openpi/models/pi0.py
++++ b/src/openpi/models/pi0.py
+@@ -272,2 +272,3 @@
+         rtc_prefix_length: int | at.Int[at.Array, ""] = 0,
++        guide=None,
+     ) -> _model.Actions:
+@@ -297,4 +298,3 @@
+
+-        def step(carry):
+-            x_t, time = carry
++        def velocity(x_t,time):
+             model_time = jnp.broadcast_to(time, batch_size)
+@@ -332,3 +332,11 @@
+
+-            next_x = x_t + dt * v_t
++            return v_t
++
++        def step(carry):
++            x_t,time=carry
++            if guide is None:
++                next_x=x_t+dt*velocity(x_t,time)
++            else:
++                from astrapi.adapters.eef_flow import update
++                next_x=update(x_t,time,dt,lambda z:velocity(z,time),guide,rtc_mask)
+             if rtc_mask is not None:

@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 import json, time, queue, threading
 import numpy as np
-import torch
 from .adapters.pose_constraints import anchor_matches
 from .pear_anchors import observation, world_route
 
@@ -140,7 +139,53 @@ def expired_close_plan(goals, states, tolerance):
     return False
 
 
+def anchor_slots(remaining, committed=0, stride=5):
+    return range((committed // stride + 1) * stride, min(50, remaining) + 1, stride)
+
+
+def stream_status(
+    goals,
+    elapsed,
+    skipped,
+    rows,
+    cfg,
+    start,
+    source,
+    carrying,
+    grasp_tick,
+    executed,
+    remaining,
+):
+    j = len(goals) - 1
+    snapshot, state = elapsed[0], elapsed[-1]
+    reason = "candidate"
+    if skipped > j:
+        reason = "passed"
+    elif cfg.get("reject_origin_return") and stale_origin(
+        snapshot,
+        state,
+        rows,
+        cfg["position_tolerance_m"],
+    ):
+        reason = "stale_origin"
+    elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
+        reason = "expired_close"
+    elif carrying and source < grasp_tick and goals[j][6] < 0:
+        reason = "stale_open"
+    elif (
+        start - source > 50
+        and np.linalg.norm(state[:3] - snapshot[:3]) > 3 * cfg["position_tolerance_m"]
+        and not executed
+    ):
+        reason = "stale_motion"
+    elif remaining is not None and remaining < 5:
+        reason = "no_window"
+    return reason
+
+
 def segment(adapter, state, sensors, target, remaining):
+    import torch
+
     cfg = adapter.config
     adapter.retries = 0
     adapter.skipped = 0
@@ -148,7 +193,7 @@ def segment(adapter, state, sensors, target, remaining):
     if target is not None:
         cpu = torch.get_rng_state()
         gpu = torch.cuda.get_rng_state(adapter.device)
-        for h in range(5, min(50, remaining) + 1, 5):
+        for h in anchor_slots(remaining):
             # No clipped translation can exceed h times the OSC scale.
             if (
                 np.linalg.norm(
@@ -237,31 +282,19 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 skipped = matched_prefix(goals, elapsed, reached)
                 while active and active[0][2] < skipped:
                     active.popleft()
-                reason = "candidate"
-                if skipped > j:
-                    reason = "passed"
-                elif cfg.get("reject_origin_return") and stale_origin(
-                    snapshot,
-                    state,
+                reason = stream_status(
+                    goals,
+                    elapsed,
+                    skipped,
                     stream_decision["anchors"],
-                    cfg["position_tolerance_m"],
-                ):
-                    reason = "stale_origin"
-                elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
-                    reason = "expired_close"
-                elif (
-                    adapter.carrying and source < adapter.grasp_tick and goals[j][6] < 0
-                ):
-                    reason = "stale_open"
-                elif (
-                    start - source > 50
-                    and np.linalg.norm(state[:3] - snapshot[:3])
-                    > 3 * cfg["position_tolerance_m"]
-                    and not stream_decision["executed_rows"]
-                ):
-                    reason = "stale_motion"
-                elif limit - start < 5:
-                    reason = "no_window"
+                    cfg,
+                    start,
+                    source,
+                    adapter.carrying,
+                    adapter.grasp_tick,
+                    stream_decision["executed_rows"],
+                    limit - start,
+                )
                 if j == 0:
                     info.update(
                         reply_tick=int(
