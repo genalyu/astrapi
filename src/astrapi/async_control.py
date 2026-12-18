@@ -54,12 +54,12 @@ class PlanningLane:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-def matched_prefix(goals, states, reached):
+def matched_prefix(goals, states, reached, *, allow_skip=None):
     """Match in time order, including crossings between adjacent sensor readings."""
     from scipy.spatial.transform import Rotation
 
     points = np.array([s[:3] for s in states])
-    index = 0
+    index = matched_at = 0
     for tick, current in enumerate(states):
         previous = states[max(0, tick - 1)]
         delta = current[:3] - previous[:3]
@@ -107,6 +107,9 @@ def matched_prefix(goals, states, reached):
                     excursion = max(distance, -np.min((pending - goal[:3]) @ direction))
                     if offset.min() > -0.9 * excursion:
                         continue
+            if j > index and allow_skip is not None and not allow_skip(index, j, matched_at, tick):
+                continue
+            matched_at = tick
             earliest = fraction
             index = j + 1
     return index

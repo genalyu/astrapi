@@ -10,13 +10,13 @@ import time
 import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
-from ..async_control import PlanningLane, matched_prefix, stream_status
+from ..async_control import PlanningLane, matched_prefix
 
-from .pose_constraints import anchor_matches
+from .pose_constraints import error
 
 BASE = (np.zeros(3), np.eye(3))
 CFG = dict(
-    position_tolerance_m=0.035, orientation_tolerance_deg=15, reject_origin_return=False
+    position_tolerance_m=0.035, orientation_tolerance_deg=15, gap_tolerance_m=0.005
 )
 ARMS = {"left": 0, "right": 10}
 
@@ -37,13 +37,14 @@ def measured(x):
 
 
 def eef_route(state, rows):
-    """Compose SI deltas in the physical arm base. Keep the policy's grip sign."""
+    """Compose SI deltas in the physical arm base. Accumulate the physical opening, including holds."""
     origin = np.r_[state[:3], Rotation.from_rotvec(state[3:6]).as_euler("xyz")]
     targets = origin + np.cumsum(rows[:, :6], axis=0)
     if not np.isfinite(targets).all():
         raise ValueError("nonfinite target")
     rot = Rotation.from_euler("xyz", targets[:, 3:]).as_rotvec()
-    return list(np.column_stack((targets[:, :3], rot, -np.sign(rows[:, 6]))))
+    gap = state[6] + np.cumsum(rows[:, 6])
+    return list(np.column_stack((targets[:, :3], rot, np.maximum(gap, 0.0))))
 
 
 def expert_trajectory(samples, *, source_unit):
@@ -58,12 +59,91 @@ def expert_trajectory(samples, *, source_unit):
         return a.round(6).tolist()
 
     return json.dumps(
-        [[t, convert(left), convert(right)] for t, left, right in samples], separators=(",", ":")
+        [[t, convert(left), convert(right)] for t, left, right in samples],
+        separators=(",", ":"),
     )
 
 
 def reached(x, g):
-    return anchor_matches(x, g, CFG, measured=True)
+    diff = error(g, x)
+    return bool(
+        np.linalg.norm(diff[:3]) <= CFG["position_tolerance_m"]
+        and np.linalg.norm(diff[3:]) <= np.deg2rad(CFG["orientation_tolerance_deg"])
+        and abs(x[6] - g[6]) <= CFG["gap_tolerance_m"]
+    )
+
+
+def progress_index(goals, trace):
+    """Require ordered width transitions before skipping approach/release poses."""
+    samples = np.asarray(trace)
+    widths = np.r_[trace[0][6], [g[6] for g in goals]]
+    tol = CFG["gap_tolerance_m"]
+
+    def phase(first, last, start, end):
+        cursor = start
+        previous = widths[first]
+        for i in range(first, last):
+            delta = widths[i + 1] - previous
+            if abs(delta) <= tol:
+                continue
+            # A skipped event needs an actual crossing near the planned site.
+            # A closed gripper alone is not evidence of object contact.
+            segment = samples[cursor : end + 1]
+            direction = np.sign(delta)
+            cross = (segment[:, 6] - previous) * direction
+            near = (
+                np.linalg.norm(segment[:, :3] - goals[i][:3], axis=1)
+                <= 2 * CFG["position_tolerance_m"]
+            )
+            hits = np.flatnonzero(
+                near
+                & (cross >= max(abs(delta) - tol, abs(delta) * 0.5))
+                & (np.minimum.accumulate(cross) <= min(tol, abs(delta) * 0.25))
+            )
+            if not hits.size:
+                return False
+            cursor += int(hits[0])
+            previous = widths[i + 1]
+        return True
+
+    index = matched_prefix(goals, trace, reached, allow_skip=phase)
+    # If a measured width transition occurred near an approach, do not
+    # command a return after departure just because pose and gap peaked
+    # on different samples. Require the full ordered event history.
+    for i in range(index, len(goals)):
+        change = widths[i + 1] - widths[i]
+        if abs(change) < 1e-7:
+            continue
+        distance = np.linalg.norm(samples[:, :3] - goals[i][:3], axis=1)
+        if distance[-1] <= 3 * CFG["position_tolerance_m"]:
+            continue
+        if abs(change) > tol and phase(0, i + 1, 0, len(trace) - 1):
+            index = i + 1
+            continue
+        # A tiny continuation of a grasp can miss width tolerance under load.
+        # Require a pose visit, a real closing/opening stroke and the opposite
+        # event afterwards. Never infer that an object was grasped.
+        if not i or abs(change) > tol:
+            continue
+        direction = np.sign(change)
+        first = i
+        while first and (widths[first] - widths[first - 1]) * direction > 0:
+            first -= 1
+        if abs(widths[i + 1] - widths[first]) <= 2 * tol:
+            continue
+        for t in np.flatnonzero(distance <= CFG["position_tolerance_m"]):
+            if np.linalg.norm(error(goals[i], samples[t])[3:]) > np.deg2rad(
+                CFG["orientation_tolerance_deg"]
+            ):
+                continue
+            if (samples[t, 6] - widths[first]) * direction <= 2 * tol:
+                continue
+            if not phase(0, i, 0, t):
+                continue
+            if np.max((samples[t, 6] - samples[t:, 6]) * direction) > 2 * tol:
+                index = i + 1
+                break
+    return index
 
 
 def normalize(row):
@@ -258,12 +338,12 @@ class Stream:
                 continue
             trace = [pose(x, ARMS[arm]) for x in plan["trace"]]
             goals = eef_route(trace[0], np.array(rows))
-            skip = matched_prefix(goals, trace, reached)
+            skip = progress_index(goals, trace)
             for group in plan["queue"]:
                 if arm not in group:
                     continue
                 i, g = group[arm]
-                if i < skip or reached(trace[-1], g):
+                if i < skip:
                     self.emit("passed", plan["number"], arm, i + 1)
                     del group[arm]
         plan["queue"][:] = [g for g in plan["queue"] if g]
@@ -298,18 +378,8 @@ class Stream:
                     rows.append(v)
                     elapsed = [pose(x, ARMS[arm]) for x in plan["trace"]]
                     goals = eef_route(elapsed[0], np.array(rows))
-                    skip = matched_prefix(goals, elapsed, reached)
-                    status = stream_status(
-                        goals,
-                        elapsed,
-                        skip,
-                        rows,
-                        CFG,
-                        tick,
-                        plan["source"],
-                        False,
-                        None,
-                    )
+                    skip = progress_index(goals, elapsed)
+                    status = "passed" if skip == len(goals) else "candidate"
                     self.emit(
                         "row",
                         plan["number"],

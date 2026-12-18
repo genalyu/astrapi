@@ -2,6 +2,8 @@
 
 import numpy as np
 import os
+from pathlib import Path
+import time
 from scipy.spatial.transform import Rotation
 from ..async_control import anchor_slots
 from .eef_stream import Stream, pose, reached
@@ -82,12 +84,42 @@ class EEFPolicy:
             or not np.isfinite(actions).all()
         ):
             raise ValueError("invalid actions")
+        # Compare identical draws, and retain the native trajectory of free arms.
+        if self.device is not None:
+            torch.cuda.set_rng_state(saved, self.device)
+        else:
+            self.policy._rng = saved
+        baseline = predict(request)
+        native = np.asarray(baseline["actions"])
+        if native.shape != actions.shape or not np.isfinite(native).all():
+            raise ValueError("invalid reference trajectory")
+        raw = actions.copy()
+        actions = actions.copy()
+        for j in range(0, self.width, 10):
+            if all(j != offset for offset, _ in target):
+                actions[:, j : j + 10] = native[:, j : j + 10]
+        if prefix and not np.array_equal(actions[:prefix], native[:prefix]):
+            raise ValueError("changed RTC prefix")
+        result = dict(result, actions=actions.tolist())
         hit = True
         for j, goal in target:
             end = pose(actions[h - 1], j)
             if self.device is not None:
                 end[6] *= 0.085
             ok = reached(end, goal)
+            self.emit(
+                "eef_error",
+                tick,
+                j,
+                h,
+                float(abs(end[6] - goal[6])),
+                float(
+                    (
+                        Rotation.from_rotvec(end[3:6])
+                        * Rotation.from_rotvec(goal[3:6]).inv()
+                    ).magnitude()
+                ),
+            )
             self.emit(
                 "prediction",
                 tick,
@@ -119,6 +151,29 @@ class EEFPolicy:
                     ):
                         self.emit("discontinuity", tick, j, kind, float(changes.max()))
                         hit = False
+        try:
+            root = Path(
+                os.environ.get("ASTRAPI_TRAJECTORIES", "logs/anchor_trajectories")
+            )
+            root.mkdir(parents=True, exist_ok=True)
+            name = f"{time.time_ns()}-{tick}-{h}.npz"
+            np.savez(
+                root / name,
+                baseline=native,
+                raw_guided=raw,
+                guided=actions,
+                selected=actions if hit else native,
+                state=state,
+                prefix=prefix,
+                slot=h,
+                tick=tick,
+                accepted=hit,
+                offsets=[j for j, _ in target],
+                goals=np.stack([g for _, g in target]),
+            )
+            self.emit("trajectories", tick, h, name)
+        except OSError as exc:
+            self.emit("trajectory_log_error", tick, str(exc))
         if hit:
             self.emit("decision", tick, "guided_chunk", h)
             result["anchor_slot"] = h
@@ -129,8 +184,4 @@ class EEFPolicy:
         if h == 50:
             self.stream.finish(0)
             self.slot = 0
-        if self.device is not None:
-            torch.cuda.set_rng_state(saved, self.device)
-        else:
-            self.policy._rng = saved
-        return predict(request)
+        return baseline
