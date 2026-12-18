@@ -105,9 +105,12 @@ def parse(chunks, receive):
         buf += piece
         if cursor is None:
             m = re.search(r'"anchors"\s*:\s*\[', buf)
-            if not m:
+            if buf.lstrip().startswith("["):
+                cursor = buf.index("[") + 1
+            elif m:
+                cursor = m.end()
+            else:
                 continue
-            cursor = m.end()
         while True:
             tail = buf[cursor:].lstrip()
             if count and tail.startswith(","):
@@ -125,7 +128,9 @@ def parse(chunks, receive):
                 return count
             count += 1
             cursor = len(buf) - len(tail) + end
-    if not count or len(json.loads(buf)["anchors"]) != count:
+    doc = json.loads(buf)
+    rows = doc.get("anchors") if isinstance(doc, dict) else doc
+    if not count or not isinstance(rows, list) or len(rows) != count:
         raise ValueError("incomplete plan")
     return count
 
