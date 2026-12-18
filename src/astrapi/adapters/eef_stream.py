@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
 from ..async_control import PlanningLane, matched_prefix, stream_status
-from ..pear_anchors import world_route, observation
+
 from .pose_constraints import anchor_matches
 
 BASE = (np.zeros(3), np.eye(3))
@@ -27,8 +27,39 @@ def pose(x, j):
     return np.r_[x[j : j + 3], R.as_rotvec(), x[j + 9], 0.0]
 
 
+def tcp_si(state):
+    rpy = Rotation.from_rotvec(state[3:6]).as_euler("xyz")
+    return np.r_[state[:3], rpy, abs(state[6] - state[7])].round(6).tolist()
+
+
 def measured(x):
-    return {arm: observation(pose(x, j), BASE) for arm, j in ARMS.items() if j < len(x)}
+    return {arm: tcp_si(pose(x, j)) for arm, j in ARMS.items() if j < len(x)}
+
+
+def eef_route(state, rows):
+    """Compose SI deltas in the physical arm base. Keep the policy's grip sign."""
+    origin = np.r_[state[:3], Rotation.from_rotvec(state[3:6]).as_euler("xyz")]
+    targets = origin + np.cumsum(rows[:, :6], axis=0)
+    if not np.isfinite(targets).all():
+        raise ValueError("nonfinite target")
+    rot = Rotation.from_euler("xyz", targets[:, 3:]).as_rotvec()
+    return list(np.column_stack((targets[:, :3], rot, -np.sign(rows[:, 6]))))
+
+
+def expert_trajectory(samples, *, source_unit):
+    """Encode timestamped absolute TCP pairs. Explicit units prevent double conversion."""
+    scale = {"cm": 0.01, "m": 1.0}[source_unit]
+
+    def convert(v):
+        a = np.array(v, dtype=float, copy=True)
+        if a.shape != (7,) or not np.isfinite(a).all():
+            raise ValueError("invalid expert TCP")
+        a[[0, 1, 2, 6]] *= scale
+        return a.round(6).tolist()
+
+    return json.dumps(
+        [[t, convert(left), convert(right)] for t, left, right in samples], separators=(",", ":")
+    )
 
 
 def reached(x, g):
@@ -80,7 +111,7 @@ def instructions(mode, sequential):
         else "Plan the whole remaining task through completion. Overlap independent subtasks whenever appropriate."
     )
     arms = (
-        'Plan both arms on one shared timeline. Preserve demonstrated division of labor and coordination when applicable. Use both keys in each row. Use null for a free arm. Example shape {"anchors":[{"left":[dx,dy,dz,dr,dp,dyaw,dwidth],"right":[dx,dy,dz,dr,dp,dyaw,dwidth]}]}.'
+        'Plan both arms on one shared timeline. Preserve demonstrated division of labor and coordination when applicable. Every row MUST include both left and right for the SAME instant. Interleave the two trajectories in time, never concatenate separate arm plans. Coordinate simultaneous movement as in the demonstration. For a stationary arm output [0,0,0,0,0,0,0] to hold its last target. Only use explicit null when that arm should be unconstrained. Example shape {"anchors":[{"left":[dx,dy,dz,dr,dp,dyaw,dwidth],"right":[dx,dy,dz,dr,dp,dyaw,dwidth]}]}.'
         if mode == "dual"
         else "Only use the "
         + mode
@@ -145,7 +176,7 @@ class DashPlanner:
     def __call__(self, packet, number, receive):
         import requests
 
-        prompt = f"""Task: {packet["task"]}. {packet.get("views", "External, left and right wrist RGB.")} Tick {packet["tick"]}. Measured TCP per arm in its own fixed base [x,y,z,roll,pitch,yaw,width]: {packet["tcp"]}. Lengths cm, angles radians. Return JSON only. {instructions(*packet["planning"])} First delta per arm is from its measured state, each subsequent delta from that arm's preceding target. Add translation in base axes and fixed-axis RPY (Rz Ry Rx). Positive width change opens, negative closes, zero holds. Preserve grasp through transport. History [start tick,row,planned endpoint step,actual published steps,measured TCP]: {json.dumps(packet["history"])}"""
+        prompt = f"""Task: {packet["task"]}. {packet.get("views", "External, left and right wrist RGB.")} Tick {packet["tick"]}. Measured TCP per arm in its own fixed base [x,y,z,roll,pitch,yaw,width]: {packet["tcp"]}. All XYZ and gripper widths, including deltas, are METRES. All angles are radians. A 5 centimetre move is 0.05. Return JSON only. {instructions(*packet["planning"])} First delta per arm is from its measured state, each subsequent delta from that arm's preceding target. Add translation in base axes and fixed-axis RPY (Rz Ry Rx). Positive width change opens, negative closes, zero holds. Preserve grasp through transport. History [start tick,row,planned endpoint step,actual published steps,measured TCP]: {json.dumps(packet["history"])}"""
         content = list(getattr(self, "expert_prefix", ())) + [
             dict(type="text", text=prompt)
         ]
@@ -188,6 +219,10 @@ class DashPlanner:
 
             def checked(row):
                 mode = packet["planning"][0]
+                if mode == "dual" and (
+                    not isinstance(row, dict) or set(row) != set(ARMS)
+                ):
+                    raise ValueError("both arm keys required")
                 if mode != "dual" and set(normalize(row)) != {mode}:
                     raise ValueError("inactive arm")
                 return receive(row)
@@ -222,7 +257,7 @@ class Stream:
             if not rows:
                 continue
             trace = [pose(x, ARMS[arm]) for x in plan["trace"]]
-            goals = world_route(trace[0], BASE, np.array(rows))
+            goals = eef_route(trace[0], np.array(rows))
             skip = matched_prefix(goals, trace, reached)
             for group in plan["queue"]:
                 if arm not in group:
@@ -262,7 +297,7 @@ class Stream:
                     rows = plan["rows"][arm]
                     rows.append(v)
                     elapsed = [pose(x, ARMS[arm]) for x in plan["trace"]]
-                    goals = world_route(elapsed[0], BASE, np.array(rows))
+                    goals = eef_route(elapsed[0], np.array(rows))
                     skip = matched_prefix(goals, elapsed, reached)
                     status = stream_status(
                         goals,
