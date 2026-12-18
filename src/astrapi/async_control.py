@@ -2,7 +2,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
-import json, time, queue, threading
+import json
+import time
+import queue
+import threading
 import numpy as np
 from .adapters.pose_constraints import anchor_matches
 from .pear_anchors import observation, world_route
@@ -139,8 +142,14 @@ def expired_close_plan(goals, states, tolerance):
     return False
 
 
-def anchor_slots(remaining, committed=0, stride=5):
-    return range((committed // stride + 1) * stride, min(50, remaining) + 1, stride)
+def anchor_slots(remaining, committed=0, stride=10):
+    if stride < 1:
+        raise ValueError("positive anchor stride required")
+    stop = min(50, remaining)
+    slots = list(range(stride, stop + 1, stride))
+    if stop == 50 and stop not in slots:
+        slots.append(stop)
+    return tuple(h for h in slots if h > committed)
 
 
 def stream_status(
@@ -168,12 +177,6 @@ def stream_status(
         reason = "stale_origin"
     elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
         reason = "expired_close"
-    elif (
-        start - source > 50
-        and np.linalg.norm(state[:3] - snapshot[:3]) > 3 * cfg["position_tolerance_m"]
-        and not executed
-    ):
-        reason = "stale_motion"
     elif remaining is not None and remaining < 5:
         reason = "no_window"
     return reason
@@ -349,12 +352,6 @@ def execute(adapter, task, index, seed, planner, lane, packet_for, tag):
                 reason = "passed"
             elif expired_close_plan(goals, elapsed, cfg["position_tolerance_m"]):
                 reason = "expired_close"
-            elif (
-                start - source > 50
-                and np.linalg.norm(state[:3] - snapshot[:3])
-                > 3 * cfg["position_tolerance_m"]
-            ):
-                reason = "stale_motion"
             elif limit - start < 5:
                 reason = "no_window"
             info.update(

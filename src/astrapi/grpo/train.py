@@ -1,6 +1,9 @@
 """Full-parameter on-policy GRPO. Balance decisions across ranks after normalizing each group."""
 
-import datetime, json, os, time
+import datetime
+import json
+import os
+import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import torch
@@ -255,7 +258,7 @@ def main(state=None, version=0, start_group=0):
                 sim_hz=sum(ep["steps"] for ep in episodes)
                 / sum(ep["control_s"] for ep in episodes),
                 stale_fraction=sum(
-                    q["status"] in ("expired_close", "stale_motion")
+                    q["status"] == "expired_close"
                     for q in replies
                 )
                 / max(1, len(replies)),
